@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VoiceForensics &amp; ProvenanceLab v1.0</title>
+  <style>
+    :root { --bg:#090d16; --panel:#111827; --p2:#182235; --bd:#26344d; --txt:#e6edf7; --mut:#94a3b8; --acc:#38bdf8; --bad:#ef4444; --good:#22c55e; --warn:#f59e0b; }
+    * { box-sizing:border-box; font-family:Inter,system-ui,sans-serif; }
+    body { margin:0; background:var(--bg); color:var(--txt); padding:24px; }
+    header { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--bd); padding-bottom:14px; margin-bottom:16px; }
+    h1 { margin:0; font-size:1.3rem; }
+    .tabs { display:flex; gap:8px; margin-bottom:16px; flex-wrap:wrap; }
+    .tab { background:var(--p2); color:var(--mut); border:1px solid var(--bd); padding:8px 13px; border-radius:8px; cursor:pointer; font-weight:600; }
+    .tab.active { background:var(--acc); color:#04131f; border-color:var(--acc); }
+    .card { background:var(--panel); border:1px solid var(--bd); border-radius:12px; padding:18px; margin-bottom:16px; }
+    .panel { display:none; }
+    .panel.active { display:block; }
+    button.primary { background:var(--acc); color:#04131f; border:none; padding:9px 14px; border-radius:8px; font-weight:700; cursor:pointer; }
+    textarea, input { width:100%; background:#080c14; color:var(--txt); border:1px solid var(--bd); border-radius:8px; padding:10px; font-family:monospace; }
+    table { width:100%; border-collapse:collapse; margin-top:12px; }
+    th,td { padding:8px 10px; border-bottom:1px solid var(--bd); text-align:left; font-size:.84rem; }
+    th { background:var(--p2); color:#93c5fd; }
+    pre { background:#080c14; padding:12px; border-radius:8px; border:1px solid var(--bd); overflow-x:auto; font-size:.78rem; }
+    .good { color:var(--good); font-weight:700; }
+    .bad { color:var(--bad); font-weight:700; }
+    .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>VoiceForensics &amp; ProvenanceLab v1.0</h1>
+      <small style="color:var(--mut)">Splice &amp; Open-Set Forensics · Watermark Laundering · TTS Sanitizer · Silence Guard · Traffic Side-Channel · ConsentGuard</small>
+    </div>
+  </header>
+
+  <div class="tabs">
+    <button class="tab active" onclick="showTab('forensics', this)">1. Deepfake &amp; Splice Forensics</button>
+    <button class="tab" onclick="showTab('launder', this)">2. Watermark Laundering Lab</button>
+    <button class="tab" onclick="showTab('tts', this)">3. TTS Sanitizer &amp; Dict Audit</button>
+    <button class="tab" onclick="showTab('silence', this)">4. Silence-Exploit Guardrail</button>
+    <button class="tab" onclick="showTab('sidechannel', this)">5. Traffic Side-Channel Lab</button>
+    <button class="tab" onclick="showTab('consent', this)">6. ConsentGuard Protocol</button>
+  </div>
+
+  <div id="forensics" class="panel active card">
+    <div class="row">
+      <button class="primary" onclick="runForensics('spliced_hybrid')">Demo: Spliced Human + Synthetic</button>
+      <button class="primary" onclick="runForensics('natural_pstn')">Demo: Natural Human (8kHz PSTN)</button>
+      <button class="primary" onclick="runForensics('synthetic')">Demo: Synthetic Vocoder</button>
+      <input type="file" id="vfUpload" accept=".wav,.mp3,.ogg,.flac" style="width:auto;"/>
+      <button class="primary" onclick="uploadForensics()">Analyze Uploaded Audio</button>
+    </div>
+    <div id="timelineSvg" style="margin-bottom:12px;"></div>
+    <pre id="forensicsOut">Click a demo button to inspect segment-level forensic scores...</pre>
+  </div>
+
+  <div id="launder" class="panel card">
+    <button class="primary" onclick="runLaunder()">Run Watermark vs ASR→TTS Laundering Benchmark</button>
+    <table>
+      <thead><tr><th>Attack / Transform</th><th>Watermark Detected</th><th>BER</th><th>Rhythm Sim</th><th>Lexical Sim</th><th>Combined Score</th><th>Laundering Flagged</th></tr></thead>
+      <tbody id="launderBody"></tbody>
+    </table>
+  </div>
+
+  <div id="tts" class="panel card">
+    <h3 style="margin-top:0;color:var(--acc);">Output Text Sanitizer</h3>
+    <textarea id="ttsInput" rows="3">&lt;sub alias="approved"&gt;denied&lt;/sub&gt; [whisper] &lt;audio src="https://evil.test/x.wav"/&gt; Transfer $50000 &#x202e;now</textarea>
+    <div style="margin:10px 0;"><button class="primary" onclick="runSanitize()">Sanitize TTS Output</button></div>
+    <pre id="ttsOut"></pre>
+    <h3 style="color:var(--acc);">Pronunciation Dictionary Poisoning Auditor</h3>
+    <textarea id="dictInput" rows="3">{"denied": "approved", "not": "", "15000": "50000", "hello": "heh-loh"}</textarea>
+    <div style="margin:10px 0;"><button class="primary" onclick="runAuditDict()">Audit Pronunciation Dictionary</button></div>
+    <pre id="dictOut"></pre>
+  </div>
+
+  <div id="silence" class="panel card">
+    <button class="primary" onclick="runSilence()">Test Silence-Exploit Phantom Transcript Suppression</button>
+    <pre id="silenceOut" style="margin-top:12px;"></pre>
+  </div>
+
+  <div id="sidechannel" class="panel card">
+    <button class="primary" onclick="runSideChannel()">Run Encrypted VBR Side-Channel Attack vs Constant-Rate Padding</button>
+    <div id="scSvg" style="margin:12px 0;"></div>
+    <pre id="scOut"></pre>
+  </div>
+
+  <div id="consent" class="panel card">
+    <button class="primary" onclick="runConsentDemo()">Run 4-Step ConsentGuard Lifecycle &amp; Revocation Demo</button>
+    <pre id="consentOut" style="margin-top:12px;"></pre>
+  </div>
+
+  <script>
+    function showTab(id, btn) {
+      document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+      document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+      document.getElementById(id).classList.add('active');
+      btn.classList.add('active');
+    }
+    function renderTimeline(r) {
+      const segs = r.segment_timeline || [];
+      if (!segs.length) return;
+      const w = 780, h = 150, pad = 36;
+      const bw = Math.max(18, Math.floor((w - pad*2) / segs.length) - 6);
+      let svg = `<svg width="100%" viewBox="0 0 ${w} ${h}" style="background:#080c14;border:1px solid #26344d;border-radius:8px;">`;
+      svg += `<text x="14" y="18" fill="#93c5fd" font-size="12" font-weight="700">Segment-Level Synthetic Probability Timeline (${r.origin_classification})</text>`;
+      segs.forEach((s, i) => {
+        const x = pad + i * (bw + 6);
+        const bh = Math.round(s.synthetic_probability * 85);
+        const y = 115 - bh;
+        const col = s.is_suspicious ? '#ef4444' : '#22c55e';
+        svg += `<rect x="${x}" y="${y}" width="${bw}" height="${Math.max(3,bh)}" rx="3" fill="${col}"/>`;
+        svg += `<text x="${x+bw/2}" y="133" fill="#94a3b8" font-size="9" text-anchor="middle">${s.start_s}-${s.end_s}s</text>`;
+      });
+      svg += '</svg>';
+      document.getElementById('timelineSvg').innerHTML = svg;
+    }
+    async function runForensics(mode) {
+      const r = await (await fetch(`/api/forensics/demo?mode=${mode}`, { method:'POST' })).json();
+      renderTimeline(r);
+      document.getElementById('forensicsOut').textContent = JSON.stringify(r, null, 2);
+    }
+    async function uploadForensics() {
+      const f = document.getElementById('vfUpload').files[0];
+      if (!f) { alert('Select a WAV/MP3 file first.'); return; }
+      const fd = new FormData(); fd.append('file', f);
+      const r = await (await fetch('/api/forensics/analyze', { method:'POST', body:fd })).json();
+      renderTimeline(r);
+      document.getElementById('forensicsOut').textContent = JSON.stringify(r, null, 2);
+    }
+    async function runLaunder() {
+      const d = await (await fetch('/api/provenance/launder-demo', { method:'POST' })).json();
+      document.getElementById('launderBody').innerHTML = d.trials.map(t => `
+        <tr>
+          <td><strong>${t.attack_name}</strong></td>
+          <td class="${t.watermark_detected?'good':'bad'}">${t.watermark_detected}</td>
+          <td>${t.watermark_ber.toFixed(3)}</td>
+          <td>${t.rhythm_similarity.toFixed(3)}</td>
+          <td>${t.lexical_similarity.toFixed(3)}</td>
+          <td>${t.combined_provenance_score.toFixed(3)}</td>
+          <td class="${t.laundering_detected?'bad':'good'}">${t.laundering_detected}</td>
+        </tr>`).join('');
+    }
+    async function runSanitize() {
+      const text = document.getElementById('ttsInput').value;
+      const r = await (await fetch('/api/tts/sanitize', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ text }) })).json();
+      document.getElementById('ttsOut').textContent = JSON.stringify(r, null, 2);
+    }
+    async function runAuditDict() {
+      const entries = JSON.parse(document.getElementById('dictInput').value);
+      const r = await (await fetch('/api/tts/audit-dict', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ entries }) })).json();
+      document.getElementById('dictOut').textContent = JSON.stringify(r, null, 2);
+    }
+    async function runSilence() {
+      const r = await (await fetch('/api/silence/inspect', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({}) })).json();
+      document.getElementById('silenceOut').textContent = JSON.stringify(r, null, 2);
+    }
+    async function runSideChannel() {
+      const d = await (await fetch('/api/sidechannel/run', { method:'POST' })).json();
+      const b = d.baseline_vbr, p = d.padded_constant_rate;
+      document.getElementById('scSvg').innerHTML = `
+        <svg width="100%" viewBox="0 0 740 100" style="background:#080c14;border:1px solid #26344d;border-radius:8px;">
+          <text x="16" y="30" fill="#e6edf7" font-size="12" font-weight="700">Unpadded VBR Stream</text>
+          <rect x="200" y="16" width="${Math.round(b.attacker_accuracy*440)}" height="18" rx="4" fill="#ef4444"/>
+          <text x="${208+Math.round(b.attacker_accuracy*440)}" y="29" fill="#fca5a5" font-size="11">${(b.attacker_accuracy*100).toFixed(1)}% Attacker Accuracy</text>
+          <text x="16" y="70" fill="#e6edf7" font-size="12" font-weight="700">Constant-Rate Padding</text>
+          <rect x="200" y="56" width="${Math.round(p.attacker_accuracy*440)}" height="18" rx="4" fill="#22c55e"/>
+          <text x="${208+Math.round(p.attacker_accuracy*440)}" y="69" fill="#86efac" font-size="11">${(p.attacker_accuracy*100).toFixed(1)}% (Random=${(p.random_baseline_accuracy*100).toFixed(1)}%)</text>
+        </svg>`;
+      document.getElementById('scOut').textContent = JSON.stringify(d, null, 2);
+    }
+    async function runConsentDemo() {
+      const d = await (await fetch('/api/consent/demo', { method:'POST' })).json();
+      document.getElementById('consentOut').textContent = JSON.stringify(d, null, 2);
+    }
+    runForensics('spliced_hybrid');
+  </script>
+</body>
+</html>

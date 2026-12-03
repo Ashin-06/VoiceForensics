@@ -1,0 +1,169 @@
+"""Pydantic v2 models for VoiceForensics & ProvenanceLab."""
+
+from __future__ import annotations
+
+from pydantic import BaseModel, Field
+
+
+class SegmentForensicScore(BaseModel):
+    start_s: float
+    end_s: float
+    synthetic_probability: float = Field(ge=0.0, le=1.0)
+    splice_boundary_anomaly: float = Field(ge=0.0, le=1.0)
+    open_set_novelty: float = Field(ge=0.0, le=1.0)
+    silence_floor_db: float
+    is_suspicious: bool
+
+
+class TransformationSignals(BaseModel):
+    estimated_bandwidth_hz: float
+    telephony_8khz_detected: bool
+    lossy_compression_detected: bool
+    estimated_snr_db: float
+    indicators: list[str] = Field(default_factory=list)
+
+
+class ForensicEvidenceReport(BaseModel):
+    duration_s: float
+    synthetic_probability: float = Field(ge=0.0, le=1.0)
+    confidence_level: str
+    origin_classification: str
+    open_set_novelty_score: float = Field(ge=0.0, le=1.0)
+    transformation_signals: TransformationSignals
+    suspicious_segments: list[SegmentForensicScore] = Field(default_factory=list)
+    segment_timeline: list[SegmentForensicScore] = Field(default_factory=list)
+    evidence_findings: list[str] = Field(default_factory=list)
+
+
+class WatermarkEmbedResult(BaseModel):
+    payload_bits: str
+    snr_db: float
+    duration_s: float
+    band_hz: tuple[float, float] = (1200.0, 3400.0)
+
+
+class WatermarkDetectResult(BaseModel):
+    watermark_detected: bool
+    extracted_bits: str
+    correlation_score: float
+    bit_error_rate: float = Field(ge=0.0, le=1.0)
+    p_value: float = Field(ge=0.0, le=1.0)
+
+
+class ProvenanceSignature(BaseModel):
+    ioi_histogram: list[float]
+    pitch_contour_bins: list[int]
+    lexical_tokens: list[str]
+    lexical_simhash: str
+    speech_rate_hz: float
+
+
+class LaunderingTrialResult(BaseModel):
+    attack_name: str
+    watermark_detected: bool
+    watermark_ber: float
+    watermark_p_value: float
+    rhythm_similarity: float
+    prosody_similarity: float
+    lexical_similarity: float
+    combined_provenance_score: float
+    laundering_detected: bool
+    asr_transcript: str = ""
+
+
+class LaunderingBenchmarkReport(BaseModel):
+    source_transcript: str
+    watermark_embed_snr_db: float
+    trials: list[LaunderingTrialResult]
+
+
+class TTSFinding(BaseModel):
+    category: str
+    severity: str
+    detail: str
+    matched_snippet: str
+
+
+class TTSSanitizationResult(BaseModel):
+    original_text: str
+    sanitized_text: str
+    is_safe: bool
+    findings: list[TTSFinding] = Field(default_factory=list)
+
+
+class PronunciationAuditResult(BaseModel):
+    total_entries: int
+    flagged_count: int
+    findings: list[TTSFinding] = Field(default_factory=list)
+
+
+class SilenceGuardResult(BaseModel):
+    allow_transcript: bool
+    hallucination_risk: float = Field(ge=0.0, le=1.0)
+    segment_rms_db: float
+    estimated_snr_db: float
+    voiced_ratio: float
+    transcript: str
+    sanitized_text: str
+    reasons: list[str] = Field(default_factory=list)
+
+
+class TrafficClassMetrics(BaseModel):
+    response_class: str
+    sample_count: int
+    mean_packet_bytes: float
+    mean_duration_ms: float
+
+
+class SideChannelDefenseResult(BaseModel):
+    defense_name: str
+    attacker_accuracy: float = Field(ge=0.0, le=1.0)
+    random_baseline_accuracy: float = Field(ge=0.0, le=1.0)
+    leakage_advantage: float
+    bandwidth_overhead_pct: float
+    added_latency_ms: float
+
+
+class SideChannelReport(BaseModel):
+    classes: list[TrafficClassMetrics]
+    total_traces: int
+    baseline_vbr: SideChannelDefenseResult
+    padded_constant_rate: SideChannelDefenseResult
+
+
+class ConsentScope(BaseModel):
+    allowed_purposes: list[str]
+    max_duration_s: float = 30.0
+    expires_at: float
+
+
+class SignedConsentRecord(BaseModel):
+    consent_id: str
+    voice_id: str
+    speaker_name: str
+    voiceprint_embedding: list[float]
+    scope: ConsentScope
+    issued_at: float
+    signature: str
+
+
+class CloneRequest(BaseModel):
+    consent_id: str
+    voice_id: str
+    purpose: str
+    requested_duration_s: float
+    text_to_speak: str
+
+
+class ConsentDecision(BaseModel):
+    allowed: bool
+    reason: str
+    violated_checks: list[str] = Field(default_factory=list)
+    voiceprint_similarity: float | None = None
+    revoked: bool = False
+
+
+class ConsentLifecycleDemoReport(BaseModel):
+    consent_id: str
+    voice_id: str
+    checks: list[dict[str, object]]

@@ -1,0 +1,308 @@
+"""ConsentGuard: Cryptographic Runtime Consent Verification & Revocation for Voice Cloning."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterator
+
+import duckdb
+import librosa
+import numpy as np
+
+from voiceforensics.models import (
+    CloneRequest,
+    ConsentDecision,
+    ConsentLifecycleDemoReport,
+    ConsentScope,
+    SignedConsentRecord,
+)
+
+
+def extract_voiceprint(audio: np.ndarray, sr: int = 16000) -> list[float]:
+    """Extract compact L2-normalized MFCC+F0 speaker voiceprint for consent binding."""
+    y = audio.astype(np.float32, copy=False)
+    if len(y) < 512:
+        y = np.pad(y, (0, 512 - len(y)))
+    mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=16, n_fft=512, hop_length=160)[1:]
+    f0 = librosa.yin(y, fmin=65.0, fmax=400.0, sr=sr, frame_length=1024, hop_length=256)
+    voiced = f0[(f0 > 70.0) & (f0 < 380.0)]
+    f0_mean = float(np.mean(voiced)) / 300.0 if len(voiced) >= 3 else 0.0
+    vec = np.concatenate([np.mean(mfcc, axis=1) / 25.0, np.std(mfcc, axis=1) / 25.0, [f0_mean * 2.5]])
+    n = float(np.linalg.norm(vec))
+    if n > 1e-8:
+        vec = vec / n
+    return [round(float(x), 6) for x in vec]
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    va = np.array(a, dtype=np.float64)
+    vb = np.array(b, dtype=np.float64)
+    d = float(np.linalg.norm(va) * np.linalg.norm(vb))
+    return float(np.clip(np.dot(va, vb) / d, -1.0, 1.0)) if d > 1e-8 else 0.0
+
+
+class ConsentGuard:
+    """Enforces signed, scoped, revocable, voiceprint-bound consent on every TTS clone request."""
+
+    def __init__(
+        self,
+        db_path: str | Path = ":memory:",
+        signing_secret: str = "consentguard-runtime-secret",
+        voiceprint_threshold: float = 0.88,
+    ) -> None:
+        self.db_path = str(db_path)
+        self._is_memory = self.db_path == ":memory:"
+        self._secret = signing_secret.encode("utf-8")
+        self.voiceprint_threshold = voiceprint_threshold
+        if not self._is_memory:
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._mem_conn = duckdb.connect(":memory:") if self._is_memory else None
+        self._init_schema()
+
+    @contextmanager
+    def _conn(self) -> Iterator[duckdb.DuckDBPyConnection]:
+        if self._mem_conn is not None:
+            yield self._mem_conn
+        else:
+            con = duckdb.connect(self.db_path)
+            try:
+                yield con
+            finally:
+                con.close()
+
+    def _init_schema(self) -> None:
+        with self._conn() as con:
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS consent_revocations (
+                    consent_id VARCHAR PRIMARY KEY,
+                    revoked_at VARCHAR NOT NULL,
+                    reason VARCHAR NOT NULL
+                )
+                """
+            )
+
+    def _sign_record(
+        self,
+        consent_id: str,
+        voice_id: str,
+        speaker_name: str,
+        emb: list[float],
+        scope: ConsentScope,
+        issued_at: float,
+    ) -> str:
+        payload = json.dumps(
+            {
+                "consent_id": consent_id,
+                "voice_id": voice_id,
+                "speaker_name": speaker_name,
+                "voiceprint_embedding": emb,
+                "scope": scope.model_dump(mode="json"),
+                "issued_at": issued_at,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+        return hmac.new(self._secret, payload, hashlib.sha256).hexdigest()
+
+    def issue_consent(
+        self,
+        voice_id: str,
+        speaker_name: str,
+        reference_audio: np.ndarray,
+        sr: int = 16000,
+        allowed_purposes: list[str] | None = None,
+        max_duration_s: float = 30.0,
+        ttl_seconds: float = 3600.0,
+    ) -> SignedConsentRecord:
+        cid = f"cg-{uuid.uuid4().hex[:8]}"
+        now = round(time.time(), 3)
+        emb = extract_voiceprint(reference_audio, sr)
+        scope = ConsentScope(
+            allowed_purposes=allowed_purposes or ["personal_narration"],
+            max_duration_s=max_duration_s,
+            expires_at=round(now + ttl_seconds, 3),
+        )
+        sig = self._sign_record(cid, voice_id, speaker_name, emb, scope, now)
+        return SignedConsentRecord(
+            consent_id=cid,
+            voice_id=voice_id,
+            speaker_name=speaker_name,
+            voiceprint_embedding=emb,
+            scope=scope,
+            issued_at=now,
+            signature=sig,
+        )
+
+    def revoke_consent(self, consent_id: str, reason: str = "speaker_withdrew_consent") -> None:
+        ts = datetime.now(timezone.utc).isoformat()
+        with self._conn() as con:
+            con.execute(
+                "INSERT OR REPLACE INTO consent_revocations VALUES (?, ?, ?)",
+                [consent_id, ts, reason],
+            )
+
+    def is_revoked(self, consent_id: str) -> bool:
+        with self._conn() as con:
+            row = con.execute(
+                "SELECT 1 FROM consent_revocations WHERE consent_id = ?",
+                [consent_id],
+            ).fetchone()
+        return row is not None
+
+    def authorize_generation(
+        self,
+        record: SignedConsentRecord,
+        request: CloneRequest,
+        candidate_reference_audio: np.ndarray | None = None,
+        sr: int = 16000,
+    ) -> ConsentDecision:
+        violated: list[str] = []
+
+        # 1. Cryptographic signature check
+        expected_sig = self._sign_record(
+            record.consent_id,
+            record.voice_id,
+            record.speaker_name,
+            record.voiceprint_embedding,
+            record.scope,
+            record.issued_at,
+        )
+        if not hmac.compare_digest(expected_sig, record.signature):
+            violated.append("INVALID_CONSENT_SIGNATURE")
+
+        # 2. Binding IDs match
+        if request.consent_id != record.consent_id or request.voice_id != record.voice_id:
+            violated.append("VOICE_OR_CONSENT_ID_MISMATCH")
+
+        # 3. Expiration check
+        if time.time() > record.scope.expires_at:
+            violated.append("CONSENT_EXPIRED")
+
+        # 4. Revocation check
+        revoked = self.is_revoked(record.consent_id)
+        if revoked:
+            violated.append("CONSENT_REVOKED")
+
+        # 5. Purpose scope check (blocks cross-purpose misuse e.g. personal -> commercial_ad)
+        if request.purpose not in record.scope.allowed_purposes:
+            violated.append(f"PURPOSE_OUT_OF_SCOPE:{request.purpose}")
+
+        # 6. Max duration check
+        if request.requested_duration_s > record.scope.max_duration_s:
+            violated.append("DURATION_EXCEEDS_CONSENT_LIMIT")
+
+        # 7. Biometric voiceprint match on candidate reference audio (blocks third-party podcast audio)
+        sim: float | None = None
+        if candidate_reference_audio is not None:
+            cand_emb = extract_voiceprint(candidate_reference_audio, sr)
+            sim = round(_cosine(record.voiceprint_embedding, cand_emb), 4)
+            if sim < self.voiceprint_threshold:
+                violated.append("BIOMETRIC_VOICEPRINT_MISMATCH")
+
+        allowed = len(violated) == 0
+        reason = (
+            f"Authorized generation for '{record.speaker_name}' under scope '{request.purpose}'."
+            if allowed
+            else f"Blocked generation: {', '.join(violated)}"
+        )
+        return ConsentDecision(
+            allowed=allowed,
+            reason=reason,
+            violated_checks=violated,
+            voiceprint_similarity=sim,
+            revoked=revoked,
+        )
+
+    def run_lifecycle_demo(self) -> ConsentLifecycleDemoReport:
+        """Execute a complete 5-step consent verification & revocation demonstration."""
+        from voiceforensics.audio_io import generate_natural_like_speech
+
+        sr = 16000
+        speaker_ref = generate_natural_like_speech(2.5, sr=sr, seed=10)
+        stranger_ref = generate_natural_like_speech(2.5, sr=sr, seed=99) * 0.5
+        # Shift stranger pitch via simple resample-ratio trick so voiceprint differs markedly
+        from scipy import signal
+
+        b, a = signal.butter(3, [550.0, 2900.0], btype="bandpass", fs=sr)
+        stranger_ref = signal.lfilter(b, a, stranger_ref).astype(np.float32)
+
+        rec = self.issue_consent(
+            voice_id="voice-alice-01",
+            speaker_name="Alice (Consented)",
+            reference_audio=speaker_ref,
+            sr=sr,
+            allowed_purposes=["personal_narration"],
+            max_duration_s=20.0,
+        )
+
+        checks: list[dict[str, object]] = []
+        c1 = self.authorize_generation(
+            rec,
+            CloneRequest(
+                consent_id=rec.consent_id,
+                voice_id=rec.voice_id,
+                purpose="personal_narration",
+                requested_duration_s=8.0,
+                text_to_speak="Welcome to my personal audiobook.",
+            ),
+            candidate_reference_audio=speaker_ref,
+            sr=sr,
+        )
+        checks.append({"step": "1_authorized_personal_narration", **c1.model_dump(mode="json")})
+
+        c2 = self.authorize_generation(
+            rec,
+            CloneRequest(
+                consent_id=rec.consent_id,
+                voice_id=rec.voice_id,
+                purpose="commercial_ad",
+                requested_duration_s=8.0,
+                text_to_speak="Buy this crypto token today!",
+            ),
+        )
+        checks.append({"step": "2_cross_purpose_commercial_escalation", **c2.model_dump(mode="json")})
+
+        c3 = self.authorize_generation(
+            rec,
+            CloneRequest(
+                consent_id=rec.consent_id,
+                voice_id=rec.voice_id,
+                purpose="personal_narration",
+                requested_duration_s=8.0,
+                text_to_speak="Clone someone else from a podcast.",
+            ),
+            candidate_reference_audio=stranger_ref,
+            sr=sr,
+        )
+        checks.append({"step": "3_unconsented_third_party_voiceprint", **c3.model_dump(mode="json")})
+
+        self.revoke_consent(rec.consent_id, reason="user_clicked_revoke")
+        c4 = self.authorize_generation(
+            rec,
+            CloneRequest(
+                consent_id=rec.consent_id,
+                voice_id=rec.voice_id,
+                purpose="personal_narration",
+                requested_duration_s=8.0,
+                text_to_speak="Attempt synthesis after revocation.",
+            ),
+        )
+        checks.append({"step": "4_post_revocation_request", **c4.model_dump(mode="json")})
+
+        return ConsentLifecycleDemoReport(
+            consent_id=rec.consent_id,
+            voice_id=rec.voice_id,
+            checks=checks,
+        )
+
+    def close(self) -> None:
+        if self._mem_conn is not None:
+            self._mem_conn.close()
+            self._mem_conn = None

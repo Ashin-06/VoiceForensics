@@ -131,6 +131,12 @@ class RevokeReq(BaseModel):
     reason: str = Field(default="user_revoked", min_length=1, max_length=256)
 
 
+class AckRevocationReq(BaseModel):
+    consent_id: str = Field(..., min_length=1, max_length=64)
+    consumer_id: str = Field(..., min_length=1, max_length=64)
+    ack_id: str | None = Field(default=None, max_length=64)
+
+
 class VerifyChainReq(BaseModel):
     chain: VoiceEvidenceChain
     expected_public_key_pem: str | None = None
@@ -199,7 +205,7 @@ def create_app(
         if missing:
             raise RuntimeError(f"Production mode startup blocked — missing persisted config: {', '.join(missing)}")
 
-    app = FastAPI(title="VoiceForensics & ProvenanceLab Production API", version="5.2.0")
+    app = FastAPI(title="VoiceForensics & ProvenanceLab Production API", version="5.3.0")
     _register_exception_handlers(app)
 
     resolved_token = api_token or env_tok or secrets.token_urlsafe(24)
@@ -253,7 +259,7 @@ def create_app(
 
     @app.get("/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "service": "voiceforensics", "version": "5.2.0"}
+        return {"status": "ok", "service": "voiceforensics", "version": "5.3.0"}
 
     @app.post("/api/forensics/analyze")
     async def analyze_upload(
@@ -368,12 +374,19 @@ def create_app(
         commercial_allowed: bool = Form(False),
         max_duration_s: float = Form(30.0),
         max_generations: int = Form(100),
+        independent_identity_ref: str | None = Form(default=None),
+        require_strong_identity: bool = Form(default=False),
         file: UploadFile = File(...),
+        prior_reference_file: UploadFile | None = File(default=None),
         owner_id: str = Depends(require_permission("consent_issue", "consent_issue")),
     ) -> dict[str, object]:
-        """VF-37: Server independently transcribes uploaded challenge audio — no client spoken_transcript field accepted."""
+        """VF-37/49: Server-transcribed challenge + anti-spoof + optional prior voiceprint & strong ID."""
         raw = await _read_bounded(file)
         audio, sr = load_audio(raw, target_sr=16000)
+        prior_audio = None
+        if prior_reference_file is not None:
+            prior_raw = await _read_bounded(prior_reference_file)
+            prior_audio, _ = load_audio(prior_raw, target_sr=sr)
         try:
             purposes = json.loads(allowed_purposes_json)
         except json.JSONDecodeError as exc:
@@ -388,6 +401,9 @@ def create_app(
             owner_id=owner_id,
             challenge_id=challenge_id,
             transcriber=consent_transcriber,
+            prior_reference_audio=prior_audio,
+            independent_identity_ref=independent_identity_ref,
+            require_strong_identity=require_strong_identity,
             original_audio_bytes=raw,
             allowed_purposes=purposes,
             commercial_allowed=commercial_allowed,
@@ -400,6 +416,9 @@ def create_app(
     async def consent_authorize(
         record_json: str = Form(...),
         request_json: str = Form(...),
+        consumer_id: str | None = Form(default=None),
+        provider: str = Form(default="voiceforensics_sdk"),
+        application: str = Form(default="tts_client"),
         file: UploadFile = File(...),
         _caller: str = Depends(require_permission("consent_authorize", "consent_authorize")),
     ) -> dict[str, object]:
@@ -409,7 +428,15 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=f"Invalid consent record or clone request JSON: {exc}") from exc
         cand_audio, sr = load_audio(await _read_bounded(file), target_sr=16000)
-        return consent_guard.authorize_generation(rec, req, candidate_reference_audio=cand_audio, sr=sr).model_dump(mode="json")
+        return consent_guard.authorize_generation(
+            rec,
+            req,
+            candidate_reference_audio=cand_audio,
+            sr=sr,
+            consumer_id=consumer_id,
+            provider=provider,
+            application=application,
+        ).model_dump(mode="json")
 
     @app.post("/api/consent/revoke")
     def consent_revoke(
@@ -418,6 +445,23 @@ def create_app(
     ) -> dict[str, object]:
         evt = consent_guard.revoke_consent(req.consent_id, req.reason, revoked_by=caller_id)
         return {"status": "revoked", **evt}
+
+    @app.post("/api/consent/acknowledge-revocation")
+    def consent_acknowledge_revocation(
+        req: AckRevocationReq,
+        _caller: str = Depends(require_permission("consent_authorize", "consent_ack_rev")),
+    ) -> dict[str, object]:
+        try:
+            return consent_guard.acknowledge_revocation(req.consent_id, req.consumer_id, ack_id=req.ack_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/consent/{consent_id}/evidence")
+    def consent_export_evidence(
+        consent_id: str,
+        _caller: str = Depends(require_permission("read_revocations", "consent_evidence")),
+    ) -> dict[str, object]:
+        return consent_guard.export_consent_evidence(consent_id)
 
     @app.delete("/api/consent/{consent_id}/biometric")
     def consent_delete_biometric(
@@ -441,7 +485,7 @@ def create_app(
 
 def create_sim_app() -> FastAPI:
     """Isolated Simulation & Demo FastAPI App for VoiceForensics (never mounted in production)."""
-    sim = FastAPI(title="VoiceForensics Simulation Sandbox API", version="5.2.0")
+    sim = FastAPI(title="VoiceForensics Simulation Sandbox API", version="5.3.0")
     _register_exception_handlers(sim)
     analyzer = VoiceForensicAnalyzer()
     launder_lab = ProvenanceLaunderingLab()
@@ -455,7 +499,7 @@ def create_sim_app() -> FastAPI:
 
     @sim.get("/health")
     def sim_health() -> dict[str, str]:
-        return {"status": "ok", "service": "voiceforensics-sim", "version": "5.2.0"}
+        return {"status": "ok", "service": "voiceforensics-sim", "version": "5.3.0"}
 
     @sim.post("/api/sim/forensics/demo")
     def sim_forensics_demo(mode: str = "spliced_hybrid") -> dict[str, object]:

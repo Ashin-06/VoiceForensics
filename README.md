@@ -1,16 +1,20 @@
-# VoiceForensics & ProvenanceLab (v5.2)
+# VoiceForensics & ProvenanceLab (v5.3)
 
 [![CI](https://github.com/Ashin-06/VoiceForensics/actions/workflows/ci.yml/badge.svg)](https://github.com/Ashin-06/VoiceForensics/actions/workflows/ci.yml)
 ![Python 3.11-3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-**Hardened Forensic Case Dossiers (Redacted HTML + Manifest + Granular Trust Matrix), Durable DuckDB `TrustedSignerRegistry` with Auditable Key Rotation, Layered Anti-Spoof Consent Verification, External Dataset Evaluator (`ExternalDatasetEvaluator`), and Provenance Laundering Lab.**
+**Selective-Coverage External Evaluator, Strong-Identity Consent API with Consumer Revocation Propagation, Durable `TrustedSignerRegistry`, and Redacted Case Dossiers.**
 
-> **Research & Legal Disclaimer:** Default deepfake detectors are calibrated on locally synthesized acoustic priors and have **not** yet been evaluated on ASVspoof 5 or In-the-Wild commercial deepfake corpora. Use `ExternalDatasetEvaluator` to run honest empirical evaluations on real external labeled corpora, and never present synthetic-domain outputs as standalone forensic proof.
+> **Research & Legal Disclaimer:** Default deepfake detectors are calibrated on locally synthesized acoustic priors and have **not** yet been evaluated on ASVspoof 5 or In-the-Wild commercial deepfake corpora. `ExternalDatasetEvaluator` strictly evaluates non-abstained samples and keeps `external_benchmark_certified=False` unless independently audited.
 
 ---
 
-## v5.2 Security, Trust & Validation Upgrades
+## v5.3 Security, Trust & Validation Upgrades
+
+- **Honest Selective External Evaluation (`VF-47`/`VF-48`)**: `ExternalDatasetEvaluator` computes AUROC (+95% bootstrap CI), EER, Brier score, and selective risk strictly over **non-abstained** predictions, separately reporting `coverage`, `abstention_rate`, `duplicate_audio_count`, `speaker_overlap_detected`, manifest SHA-256, and `per_generator`/`per_speaker`/`per_condition` slices.
+- **API-Exposed Strong Identity Assurance & Fail-Closed Anti-Spoof (`VF-49`)**: `POST /api/consent/issue` accepts `prior_reference_file`, `independent_identity_ref`, and `require_strong_identity`; default anti-spoof screening fails closed on `inconclusive_abstain` or `uncertain_open_set` challenge audio (`likely_human` required).
+- **Consent Event Ledger & Downstream Revocation Propagation (`VF-50`)**: Persists every issuance, generation, consumer registration, revocation dispatch, and downstream acknowledgement in DuckDB (`consent_events` & `consent_consumers`), exposed via `POST /api/consent/acknowledge-revocation` and `GET /api/consent/{consent_id}/evidence`.
 
 - **Durable `TrustedSignerRegistry` & Immutable Signer Rotation (`VF-41`/`VF-42`)**: Persists signers, key fingerprints (`sha256`), key validity windows, and an immutable `signer_audit_events` log in DuckDB; `register_signer()` rejects silent overwrites (`ValueError`), while `rotate_signer_key()` (`POST /api/signers/rotate`) records explicit rotations while preserving non-revoked historical keys.
 - **Layered Consent Identity Assurance (`VF-43`)**: `verify_audio_challenge_and_issue_consent()` pairs server-side ASR phrase matching with anti-spoof synthetic/splice screening, optional prior-voiceprint matching (`prior_reference_audio`), external identity binding (`independent_identity_ref`), and explicit `identity_assurance_level` (`L1_challenge_and_antispoof`, `L2_prior_voiceprint_verified`, `L3_independent_id_and_biometric`).

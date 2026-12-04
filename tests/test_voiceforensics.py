@@ -198,7 +198,7 @@ def test_all_non_health_routes_require_auth_and_server_transcribed_consent_vf36_
         consent_transcriber=lambda _a, _sr: spoken_holder["text"],
     )
     client = TestClient(app)
-    assert client.get("/health").json() == {"status": "ok", "service": "voiceforensics", "version": "5.2.0"}
+    assert client.get("/health").json() == {"status": "ok", "service": "voiceforensics", "version": "5.3.0"}
 
     for route in app.routes:
         if isinstance(route, APIRoute) and route.path.startswith("/api/"):
@@ -243,7 +243,7 @@ def test_all_non_health_routes_require_auth_and_server_transcribed_consent_vf36_
     assert rec_r.status_code == 200
     cid = json.loads(rec_r.text)["consent_id"]
     assert client.delete(f"/api/consent/{cid}/biometric", headers=hdr).json()["biometric_deleted"] is True
-    assert TestClient(create_sim_app()).get("/health").json()["version"] == "5.2.0"
+    assert TestClient(create_sim_app()).get("/health").json()["version"] == "5.3.0"
 
 
 def test_top_level_exports_investigator_html_and_consent_evidence(tmp_path) -> None:
@@ -258,7 +258,7 @@ def test_top_level_exports_investigator_html_and_consent_evidence(tmp_path) -> N
     )
     from voiceforensics.cli import app as cli_app
 
-    assert voiceforensics.__version__ == "5.2.0"
+    assert voiceforensics.__version__ == "5.3.0"
     sr = 16000
     spliced, _ = splice_audio(
         generate_natural_like_speech(2.0, sr, seed=5),
@@ -407,3 +407,132 @@ def test_v52_durable_signer_rotation_layered_consent_and_external_eval_vf41_to_v
         ],
     )
     assert ext_rep.total_samples == 2 and 0.0 <= ext_rep.auroc <= 1.0 and 0.0 <= ext_rep.eer <= 1.0
+
+
+def test_v53_external_eval_abstention_split_and_consent_revocation_vf47_to_vf50(tmp_path) -> None:
+    import soundfile as sf
+    from fastapi.testclient import TestClient
+
+    import voiceforensics
+    from voiceforensics.api import create_app
+    from voiceforensics.audio_io import (
+        generate_natural_like_speech,
+        generate_synthetic_like_speech,
+    )
+
+    sr = 16000
+    hum = generate_natural_like_speech(2.2, sr, seed=10)
+    syn = generate_synthetic_like_speech(2.2, sr, seed=21)
+    p_hum = tmp_path / "h.wav"
+    p_syn = tmp_path / "s.wav"
+    p_dup = tmp_path / "h_dup.wav"
+    sf.write(p_hum, hum, sr)
+    sf.write(p_syn, syn, sr)
+    sf.write(p_dup, hum, sr)
+
+    # VF-47/VF-48: abstention-aware evaluation, duplicate & speaker-overlap checks, honest certification flag
+    rep_ext = voiceforensics.ExternalDatasetEvaluator().evaluate_manifest(
+        "v53_audit_manifest",
+        [
+            voiceforensics.ExternalEvalSample(audio_path=str(p_hum), is_synthetic=False, speaker_id="spk-shared", split_partition="train"),
+            voiceforensics.ExternalEvalSample(audio_path=str(p_dup), is_synthetic=False, speaker_id="spk-shared", split_partition="eval"),
+            voiceforensics.ExternalEvalSample(audio_path=str(p_syn), is_synthetic=True, speaker_id="spk-syn", split_partition="eval"),
+        ],
+    )
+    assert rep_ext.manifest_integrity_verified is True
+    assert rep_ext.external_benchmark_certified is False
+    assert rep_ext.duplicate_audio_count == 1
+    assert rep_ext.speaker_overlap_detected is True
+    assert rep_ext.underpowered is True
+    assert 0.0 <= rep_ext.coverage <= 1.0 and 0.0 <= rep_ext.abstention_rate <= 1.0
+
+    # VF-49/VF-50: Fail-closed inconclusive anti-spoof, consumer tracking, revocation ack & consent evidence API
+    spoken = {"phrase": ""}
+    app = create_app(
+        db_path=tmp_path / "vf_consent_v53.duckdb",
+        api_token="vf53-token",
+        consent_transcriber=lambda _a, _sr: spoken["phrase"],
+    )
+    client = TestClient(app)
+    hdr = {"X-API-Token": "vf53-token"}
+    wav_buf_path = tmp_path / "hum_ref.wav"
+    sf.write(wav_buf_path, hum, sr)
+    wav_bytes = wav_buf_path.read_bytes()
+
+    # Low-energy / silent audio is inconclusive and MUST fail closed on /api/consent/issue
+    sil_path = tmp_path / "silent.wav"
+    sf.write(sil_path, hum * 0.0001, sr)
+    ch_sil = client.post("/api/consent/challenge", headers=hdr, json={"voice_id": "v-sil"}).json()
+    spoken["phrase"] = ch_sil["spoken_phrase"]
+    res_sil = client.post(
+        "/api/consent/issue",
+        headers=hdr,
+        data={"voice_id": "v-sil", "speaker_name": "Sil", "challenge_id": ch_sil["challenge_id"]},
+        files={"file": ("sil.wav", sil_path.read_bytes(), "audio/wav")},
+    )
+    assert res_sil.status_code == 400 and "CONSENT_CHALLENGE_SPOOF_OR_INCONCLUSIVE" in res_sil.json()["detail"]
+
+    # L3 issuance + consumer tracking + revocation propagation + acknowledgement
+    ch_ok = client.post("/api/consent/challenge", headers=hdr, json={"voice_id": "v-l3"}).json()
+    spoken["phrase"] = ch_ok["spoken_phrase"]
+    res_ok = client.post(
+        "/api/consent/issue",
+        headers=hdr,
+        data={
+            "voice_id": "v-l3",
+            "speaker_name": "Alice",
+            "challenge_id": ch_ok["challenge_id"],
+            "independent_identity_ref": "gov-id-99",
+            "require_strong_identity": "true",
+        },
+        files=[
+            ("file", ("hum.wav", wav_bytes, "audio/wav")),
+            ("prior_reference_file", ("prior.wav", wav_bytes, "audio/wav")),
+        ],
+    )
+    assert res_ok.status_code == 200
+    rec_json = res_ok.json()
+    cid = rec_json["consent_id"]
+    assert rec_json["identity_assurance_level"] == "L3_independent_id_and_biometric"
+
+    clone_req = {
+        "consent_id": cid,
+        "voice_id": "v-l3",
+        "purpose": "personal_narration",
+        "platform": "voiceforensics_sdk",
+        "text_to_speak": "Hello",
+        "requested_duration_s": 4.0,
+    }
+    auth_res = client.post(
+        "/api/consent/authorize",
+        headers=hdr,
+        data={
+            "record_json": res_ok.text,
+            "request_json": json.dumps(clone_req),
+            "consumer_id": "elevenlabs-worker-1",
+            "provider": "elevenlabs",
+            "application": "dubbing-app",
+        },
+        files={"file": ("cand.wav", wav_bytes, "audio/wav")},
+    )
+    assert auth_res.status_code == 200 and auth_res.json()["allowed"] is True
+
+    rev_res = client.post("/api/consent/revoke", headers=hdr, json={"consent_id": cid, "reason": "user_opt_out"})
+    assert rev_res.status_code == 200 and rev_res.json()["already_revoked"] is False
+
+    ev_pre = client.get(f"/api/consent/{cid}/evidence", headers=hdr).json()
+    assert ev_pre["revocation_propagation"]["pending_consumers"] == ["elevenlabs-worker-1"]
+
+    ack_res = client.post(
+        "/api/consent/acknowledge-revocation",
+        headers=hdr,
+        json={"consent_id": cid, "consumer_id": "elevenlabs-worker-1", "ack_id": "ack-001"},
+    )
+    assert ack_res.status_code == 200 and ack_res.json()["ack_id"] == "ack-001"
+
+    ev_res = client.get(f"/api/consent/{cid}/evidence", headers=hdr)
+    assert ev_res.status_code == 200
+    ev = ev_res.json()
+    assert ev["revocation_propagation"]["acknowledged_count"] == 1
+    assert ev["revocation_propagation"]["pending_consumers"] == []
+    assert any(e["event_type"] == "revocation_acknowledged" for e in ev["consent_events"])

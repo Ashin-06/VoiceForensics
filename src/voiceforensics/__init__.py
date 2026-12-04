@@ -42,7 +42,7 @@ from voiceforensics.provenance.watermark import (
 from voiceforensics.sidechannel.traffic_lab import TrafficSideChannelLab
 from voiceforensics.silence_exploit.silence_guard import SilenceHallucinationGuard
 
-__version__ = "5.2.0"
+__version__ = "5.3.0"
 
 __all__ = [
     "CloneRequest",

@@ -193,6 +193,48 @@ class ConsentGuard:
                 )
                 """
             )
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS consent_events (
+                    event_id VARCHAR PRIMARY KEY,
+                    consent_id VARCHAR NOT NULL,
+                    event_type VARCHAR NOT NULL,
+                    actor VARCHAR NOT NULL,
+                    details_json VARCHAR NOT NULL,
+                    timestamp_utc VARCHAR NOT NULL
+                )
+                """
+            )
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS consent_consumers (
+                    consent_id VARCHAR NOT NULL,
+                    consumer_id VARCHAR NOT NULL,
+                    provider VARCHAR NOT NULL,
+                    application VARCHAR NOT NULL,
+                    last_used_at VARCHAR NOT NULL,
+                    revocation_dispatched_at VARCHAR,
+                    revocation_ack_at VARCHAR,
+                    revocation_ack_id VARCHAR,
+                    PRIMARY KEY (consent_id, consumer_id)
+                )
+                """
+            )
+
+    def _log_event(
+        self, con: duckdb.DuckDBPyConnection, consent_id: str, event_type: str, actor: str, details: dict[str, object]
+    ) -> None:
+        con.execute(
+            "INSERT INTO consent_events VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                f"ce-{uuid.uuid4().hex[:10]}",
+                consent_id,
+                event_type,
+                actor,
+                json.dumps(details, sort_keys=True, default=str),
+                datetime.now(UTC).isoformat(),
+            ],
+        )
 
     def _encrypt_embedding(self, consent_id: str, emb: list[float]) -> str:
         nonce = os.urandom(12)
@@ -335,19 +377,19 @@ class ConsentGuard:
                 "CONSENT_STRONG_IDENTITY_REQUIRED: challenge transcription alone cannot authorize strong-identity consent without prior_reference_audio and independent_identity_ref."
             )
 
-        # Layer 1: Anti-spoof & synthetic speech check on challenge audio
+        # Layer 1: Anti-spoof & synthetic speech check on challenge audio (VF-49: fail closed on inconclusive)
         if anti_spoof_checker is not None:
             is_human_ok, synth_prob, spoof_label = anti_spoof_checker(reference_audio, sr)
         else:
             from voiceforensics.forensics.analyzer import VoiceForensicAnalyzer
 
-            rep = VoiceForensicAnalyzer(sr=sr).analyze(reference_audio, sr)
+            rep = VoiceForensicAnalyzer(sr=sr).analyze_with_abstention(reference_audio, sr)
             synth_prob = float(rep.synthetic_probability)
             spoof_label = rep.origin_classification
-            is_human_ok = spoof_label not in {"likely_synthetic", "spliced_hybrid"}
+            is_human_ok = spoof_label == "likely_human"
         if not is_human_ok:
             raise ValueError(
-                f"CONSENT_CHALLENGE_SPOOF_OR_SYNTHETIC_DETECTED: origin='{spoof_label}', p_syn={synth_prob:.3f}."
+                f"CONSENT_CHALLENGE_SPOOF_OR_INCONCLUSIVE: origin='{spoof_label}', p_syn={synth_prob:.3f}."
             )
 
         # Layer 2: Optional verification against a previously established speaker voiceprint
@@ -492,6 +534,13 @@ class ConsentGuard:
                     "INSERT INTO voice_quota_usage VALUES (?, 0, ?)",
                     [voice_id, int(max_generations)],
                 )
+            self._log_event(
+                con,
+                cid,
+                "consent_issued",
+                owner_id,
+                {"voice_id": voice_id, "identity_assurance_level": identity_assurance_level},
+            )
 
         return SignedConsentRecord(
             consent_id=cid,
@@ -516,6 +565,7 @@ class ConsentGuard:
             row = con.execute("SELECT 1 FROM consent_voiceprints WHERE consent_id = ?", [consent_id]).fetchone()
             existed = row is not None
             con.execute("DELETE FROM consent_voiceprints WHERE consent_id = ?", [consent_id])
+            self._log_event(con, consent_id, "biometric_deleted", deleted_by, {"existed": existed})
         self.revoke_consent(consent_id, reason="biometric_data_deleted", revoked_by=deleted_by)
         return existed
 
@@ -551,6 +601,17 @@ class ConsentGuard:
                     "INSERT INTO consent_revocations VALUES (?, ?, ?, ?)",
                     [consent_id, ts, reason, revoked_by],
                 )
+                con.execute(
+                    "UPDATE consent_consumers SET revocation_dispatched_at = ? WHERE consent_id = ? AND revocation_dispatched_at IS NULL",
+                    [ts, consent_id],
+                )
+                self._log_event(
+                    con,
+                    consent_id,
+                    "consent_revoked",
+                    revoked_by,
+                    {"reason": reason},
+                )
             event = {
                 "consent_id": consent_id,
                 "revoked_at": ts,
@@ -562,6 +623,102 @@ class ConsentGuard:
         for cb in listeners:
             cb(dict(event))
         return {**event, "already_revoked": False}
+
+    def register_consumer(
+        self, consent_id: str, consumer_id: str, *, provider: str, application: str
+    ) -> None:
+        """Register a downstream service/model consuming this consent for revocation propagation (VF-50)."""
+        ts = datetime.now(UTC).isoformat()
+        with self._lock, self._conn() as con:
+            con.execute(
+                """
+                INSERT INTO consent_consumers (consent_id, consumer_id, provider, application, last_used_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (consent_id, consumer_id) DO UPDATE SET last_used_at = excluded.last_used_at
+                """,
+                [consent_id, consumer_id, provider, application, ts],
+            )
+            self._log_event(
+                con,
+                consent_id,
+                "consumer_registered",
+                consumer_id,
+                {"provider": provider, "application": application},
+            )
+
+    def acknowledge_revocation(
+        self, consent_id: str, consumer_id: str, ack_id: str | None = None
+    ) -> dict[str, object]:
+        """Record downstream consumer acknowledgement of consent revocation (VF-50)."""
+        ts = datetime.now(UTC).isoformat()
+        resolved_ack = ack_id or f"ack-{uuid.uuid4().hex[:10]}"
+        with self._lock, self._conn() as con:
+            row = con.execute(
+                "SELECT 1 FROM consent_consumers WHERE consent_id = ? AND consumer_id = ?",
+                [consent_id, consumer_id],
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown consumer '{consumer_id}' for consent_id '{consent_id}'.")
+            con.execute(
+                """
+                UPDATE consent_consumers
+                SET revocation_ack_at = ?, revocation_ack_id = ?,
+                    revocation_dispatched_at = COALESCE(revocation_dispatched_at, ?)
+                WHERE consent_id = ? AND consumer_id = ?
+                """,
+                [ts, resolved_ack, ts, consent_id, consumer_id],
+            )
+            self._log_event(
+                con,
+                consent_id,
+                "revocation_acknowledged",
+                consumer_id,
+                {"ack_id": resolved_ack},
+            )
+        return {"consent_id": consent_id, "consumer_id": consumer_id, "ack_id": resolved_ack, "acknowledged_at": ts}
+
+    def get_consent_events(self, consent_id: str) -> list[dict[str, object]]:
+        with self._lock, self._conn() as con:
+            rows = con.execute(
+                "SELECT event_id, event_type, actor, details_json, timestamp_utc FROM consent_events WHERE consent_id = ? ORDER BY timestamp_utc ASC",
+                [consent_id],
+            ).fetchall()
+        return [
+            {
+                "event_id": str(r[0]),
+                "event_type": str(r[1]),
+                "actor": str(r[2]),
+                "details": json.loads(str(r[3])),
+                "timestamp_utc": str(r[4]),
+            }
+            for r in rows
+        ]
+
+    def get_revocation_propagation_status(self, consent_id: str) -> dict[str, object]:
+        with self._lock, self._conn() as con:
+            rows = con.execute(
+                "SELECT consumer_id, provider, application, revocation_dispatched_at, revocation_ack_at, revocation_ack_id FROM consent_consumers WHERE consent_id = ?",
+                [consent_id],
+            ).fetchall()
+        consumers = [
+            {
+                "consumer_id": str(r[0]),
+                "provider": str(r[1]),
+                "application": str(r[2]),
+                "dispatched_at": str(r[3]) if r[3] is not None else None,
+                "acknowledged_at": str(r[4]) if r[4] is not None else None,
+                "ack_id": str(r[5]) if r[5] is not None else None,
+            }
+            for r in rows
+        ]
+        ack_cnt = sum(1 for c in consumers if c["acknowledged_at"] is not None)
+        pending = [c["consumer_id"] for c in consumers if c["acknowledged_at"] is None]
+        return {
+            "total_consumers": len(consumers),
+            "acknowledged_count": ack_cnt,
+            "pending_consumers": pending,
+            "consumers": consumers,
+        }
 
     def is_revoked(self, consent_id: str) -> bool:
         with self._lock, self._conn() as con:
@@ -623,6 +780,8 @@ class ConsentGuard:
             "identity_assurance_level": record.identity_assurance_level if record else "unknown",
             "anti_spoof_checked": record.anti_spoof_checked if record else False,
             "revocation_listener_count": listener_count,
+            "consent_events": self.get_consent_events(consent_id),
+            "revocation_propagation": self.get_revocation_propagation_status(consent_id),
             "exported_at_utc": exported_at,
         }
         canonical = json.dumps(bundle_body, sort_keys=True, default=str).encode("utf-8")
@@ -720,6 +879,10 @@ class ConsentGuard:
         request: CloneRequest,
         candidate_reference_audio: np.ndarray | None = None,
         sr: int = 16000,
+        *,
+        consumer_id: str | None = None,
+        provider: str = "voiceforensics_sdk",
+        application: str = "tts_client",
     ) -> ConsentDecision:
         violated: list[str] = []
 
@@ -803,6 +966,9 @@ class ConsentGuard:
                 generations_used=used_now,
                 revoked=revoked,
             )
+
+        if consumer_id:
+            self.register_consumer(record.consent_id, consumer_id, provider=provider, application=application)
 
         return ConsentDecision(
             allowed=True,

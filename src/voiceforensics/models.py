@@ -45,11 +45,24 @@ class UnknownGeneratorReport(BaseModel):
     n_unseen_synthetic_test: int
 
 
+class CustodyEvent(BaseModel):
+    """Hash-linked step inside a VoiceEvidenceChain custody log."""
+
+    seq: int
+    event_type: str
+    timestamp_utc: str
+    details: dict[str, Any] = Field(default_factory=dict)
+    prev_event_hash: str
+    event_hash: str
+
+
 class VoiceEvidenceChain(BaseModel):
-    """Tamper-evident forensic Chain-of-Custody envelope (vse-1.0, VF-35)."""
+    """Ed25519-signed, hash-linked Chain-of-Custody envelope (vse-1.0, VF-35)."""
 
     schema_version: str = "vse-1.0"
     evidence_id: str
+    original_file_sha256: str
+    decoded_pcm_sha256: str
     recording_sha256: str
     sample_rate: int
     duration_s: float
@@ -58,6 +71,10 @@ class VoiceEvidenceChain(BaseModel):
     transformations_detected: list[str] = Field(default_factory=list)
     findings_summary: dict[str, Any]
     uncertainty_note: str
+    events: list[CustodyEvent] = Field(default_factory=list)
+    chain_tip_hash: str
+    signature_algorithm: str = "Ed25519"
+    public_key_pem: str
     signature: str
 
 
@@ -198,16 +215,29 @@ class ConsentScope(BaseModel):
     allowed_purposes: list[str]
     allowed_platforms: list[str] = Field(default_factory=lambda: ["voiceforensics_sdk"])
     commercial_allowed: bool = False
-    max_duration_s: float = 30.0
-    max_generations: int = 100
+    max_duration_s: float = Field(default=30.0, gt=0.0, le=120.0)
+    max_generations: int = Field(default=100, ge=1, le=1000)
+    expires_at: float
+
+
+class ConsentChallenge(BaseModel):
+    """One-time spoken phrase challenge proving live voice owner authorization."""
+
+    challenge_id: str
+    voice_id: str
+    owner_id: str
+    spoken_phrase: str
     expires_at: float
 
 
 class SignedConsentRecord(BaseModel):
+    """Signed consent credential containing biometric SHA-256 commitment (raw floats stay server-side)."""
+
     consent_id: str
     voice_id: str
+    owner_id: str = "owner"
     speaker_name: str
-    voiceprint_embedding: list[float]
+    voiceprint_sha256: str
     scope: ConsentScope
     issued_at: float
     signature: str
@@ -219,8 +249,8 @@ class CloneRequest(BaseModel):
     purpose: str
     platform: str = "voiceforensics_sdk"
     is_commercial: bool = False
-    requested_duration_s: float
-    text_to_speak: str
+    requested_duration_s: float = Field(..., gt=0.0, le=120.0)
+    text_to_speak: str = Field(..., min_length=1, max_length=2000)
 
 
 class ConsentDecision(BaseModel):

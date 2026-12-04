@@ -128,8 +128,13 @@ def consent_demo() -> None:
 
 
 @app.command()
-def serve(host: str = "127.0.0.1", port: int = 8003) -> None:
-    """Launch the VoiceForensics FastAPI Dashboard."""
+def serve(
+    host: str = "127.0.0.1",
+    port: int = 8003,
+    sim: bool = typer.Option(False, help="Run isolated simulation sandbox instead of production API"),
+) -> None:
+    """Launch the VoiceForensics FastAPI server (production by default, --sim for sandbox)."""
     import uvicorn
 
-    uvicorn.run("voiceforensics.api:app", host=host, port=port, reload=False)
+    target = "voiceforensics.api:sim_app" if sim else "voiceforensics.api:app"
+    uvicorn.run(target, host=host, port=port, reload=False)

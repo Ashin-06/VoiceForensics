@@ -5,8 +5,9 @@ from __future__ import annotations
 import html
 import re
 import unicodedata
+from collections.abc import Callable
 from html.parser import HTMLParser
-from typing import Any, Callable
+from typing import Any
 
 from voiceforensics.models import (
     PronunciationAuditResult,
@@ -28,7 +29,7 @@ _INLINE_TAG_RE = re.compile(
     r"""(?:\[(?:whisper|whispering|whispers|laugh|sigh|sighs|gasp|scream|angry|sad|urgent|pause|music|beep)[^\]]*\]"""
     r"""|<\|(?:whisper|angry|sad|happy|urgent|system|im_start|im_end)[^>]*\|>"""
     r"""|\{(?:style|emotion|tone)\s*=\s*[^}]+\})""",
-    re.I,
+    re.IGNORECASE,
 )
 
 _ANTONYM_PAIRS = [
@@ -185,7 +186,7 @@ class TTSOutputSanitizer:
             cleaned = "".join(parser.text_parts)
             if parser.malformed_detected or has_unclosed_lt:
                 failed_closed = True
-        except Exception as exc:
+        except (AssertionError, TypeError, ValueError) as exc:
             failed_closed = True
             findings.append(
                 TTSFinding(

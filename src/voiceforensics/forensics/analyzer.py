@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from pathlib import Path
 
 import numpy as np
@@ -38,7 +39,7 @@ def _compute_ece(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 8) -> flo
     bins = np.linspace(0.0, 1.0, n_bins + 1)
     ece = 0.0
     n = max(len(y_true), 1)
-    for lo, hi in zip(bins[:-1], bins[1:]):
+    for lo, hi in itertools.pairwise(bins):
         mask = (y_prob >= lo) & (y_prob <= hi if hi == 1.0 else y_prob < hi)
         if np.any(mask):
             ece += (float(np.sum(mask)) / n) * abs(float(np.mean(y_true[mask])) - float(np.mean(y_prob[mask])))
@@ -73,9 +74,9 @@ def _generate_unseen_vocoder_speech(duration_s: float = 2.5, sr: int = 16000, se
 class VoiceForensicAnalyzer:
     """Group-disjoint calibrated speech forensic analyzer with dedicated 0.25s splice model & custody."""
 
-    def __init__(self, sr: int = 16000, evidence_secret: str | None = None) -> None:
+    def __init__(self, sr: int = 16000, evidence_private_key_pem: str | None = None) -> None:
         self.sr = sr
-        self.packager = VoiceEvidencePackager(signing_secret=evidence_secret)
+        self.packager = VoiceEvidencePackager(private_key_pem=evidence_private_key_pem)
 
         # Full / 1.0s detector + Platt calibration
         self.scaler = StandardScaler()
@@ -161,7 +162,7 @@ class VoiceForensicAnalyzer:
 
     def _fit_disjoint_baseline(self) -> None:
         """Strictly partition base recording identities BEFORE augmentation (VF-17/18/19)."""
-        X_tr, y_tr, _, Xs_tr_raw, ys_tr = self._build_split_arrays(range(0, 10))
+        X_tr, y_tr, _, Xs_tr_raw, ys_tr = self._build_split_arrays(range(10))
         X_cal, y_cal, _, Xs_cal_raw, ys_cal = self._build_split_arrays(range(10, 14))
         X_te, y_te, _, Xs_te_raw, ys_te = self._build_split_arrays(range(14, 18))
 
@@ -412,6 +413,7 @@ class VoiceForensicAnalyzer:
         sr: int = 16000,
         window_s: float = 1.0,
         hop_s: float = 0.5,
+        original_bytes: bytes | None = None,
     ) -> ForensicEvidenceReport:
         dur_s = round(len(audio) / max(sr, 1), 3)
         bw_hz, snr_db = estimate_bandwidth_and_snr_proxy(audio, sr)
@@ -540,5 +542,5 @@ class VoiceForensicAnalyzer:
             segment_timeline=timeline,
             evidence_findings=findings,
         )
-        custody = self.packager.package_forensic_report(audio, sr, report)
+        custody = self.packager.package_forensic_report(audio, sr, report, original_bytes=original_bytes)
         return report.model_copy(update={"chain_of_custody": custody})

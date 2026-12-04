@@ -78,7 +78,7 @@ class SpreadSpectrumWatermarker:
 
     def _pn_chips(self, sr: int, n_bins: int, content_id: str = "default", key_id: str | None = None) -> tuple[str, np.ndarray]:
         resolved_kid, sec_bytes = self.key_ring.get_secret(key_id)
-        msg = f"dsss-v2|{resolved_kid}|{content_id}".encode("utf-8")
+        msg = f"dsss-v2|{resolved_kid}|{content_id}".encode()
         digest = hmac.new(sec_bytes, msg, hashlib.sha256).digest()
         seed_seq = np.random.SeedSequence(list(np.frombuffer(digest, dtype=np.uint32)))
         rng = np.random.default_rng(seed_seq)

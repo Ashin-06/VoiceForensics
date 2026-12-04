@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import re
 from difflib import SequenceMatcher
 
@@ -40,8 +41,8 @@ def _sequence_aware_lexical_similarity(tokens_a: list[str], tokens_b: list[str])
     if not tokens_a or not tokens_b:
         return 0.0
     seq_ratio = SequenceMatcher(None, tokens_a, tokens_b).ratio()
-    bigrams_a = set(zip(tokens_a, tokens_a[1:]))
-    bigrams_b = set(zip(tokens_b, tokens_b[1:]))
+    bigrams_a = set(itertools.pairwise(tokens_a))
+    bigrams_b = set(itertools.pairwise(tokens_b))
     if bigrams_a or bigrams_b:
         bg_jac = len(bigrams_a & bigrams_b) / max(len(bigrams_a | bigrams_b), 1)
     else:

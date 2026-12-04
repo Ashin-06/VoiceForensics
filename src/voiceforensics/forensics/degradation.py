@@ -56,7 +56,7 @@ def apply_lossy_compression(
                 out_c.mux(pkt)
         decoded, _ = load_audio(buf.getvalue(), target_sr=sr)
         return decoded[: len(audio)] if len(decoded) >= len(audio) else np.pad(decoded, (0, len(audio) - len(decoded)))
-    except Exception:
+    except (av.FFmpegError, OSError, RuntimeError, ValueError):
         # Fallback to Opus/Vorbis or low-pass perceptual quantizer if codec unavailable
         sos = signal.butter(4, min(5200.0, 0.45 * sr), btype="lowpass", fs=sr, output="sos")
         return signal.sosfilt(sos, audio.astype(np.float64)).astype(np.float32)

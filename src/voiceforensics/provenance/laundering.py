@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import logging
 
 import av
 import numpy as np
-from scipy import signal
 
 from voiceforensics.audio_io import generate_natural_like_speech, resample_audio
 from voiceforensics.forensics.degradation import (
@@ -71,8 +71,8 @@ def _resynthesize_tts(
                 mp3 = asyncio.run(_run())
             if mp3:
                 return _decode_mp3(mp3, target_sr=target_sr)
-        except Exception:
-            pass
+        except (RuntimeError, OSError, TimeoutError, ValueError) as exc:
+            logging.getLogger(__name__).debug("edge-tts re-synthesis failed, using offline fallback: %s", exc)
 
     # Deterministic re-synthesis with a completely different speaker timbre & phase
     seed = int(hashlib.sha256(f"resynth:{voice}:{transcript}".encode()).hexdigest()[:8], 16)
@@ -121,8 +121,8 @@ class ProvenanceLaunderingLab:
                 t_out = " ".join((s.text or "").strip() for s in segs).strip()
                 if t_out:
                     laundered_transcript = t_out
-            except Exception:
-                pass
+            except (ImportError, RuntimeError, OSError, ValueError) as exc:
+                logging.getLogger(__name__).debug("Whisper laundering pass failed, keeping source transcript: %s", exc)
 
         resynth_audio = _resynthesize_tts(
             laundered_transcript,

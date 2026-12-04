@@ -1,9 +1,10 @@
-"""Re-synthesis-resilient Rhythm-Prosody-Lexical Provenance Engine (defends against ASR->TTS laundering)."""
+"""Sequence-aware Rhythm-Prosody-Lexical Similarity Engine (separates content match from origin proof)."""
 
 from __future__ import annotations
 
 import hashlib
 import re
+from difflib import SequenceMatcher
 
 import librosa
 import numpy as np
@@ -34,8 +35,22 @@ def _simhash(tokens: list[str], n_bits: int = 64) -> str:
     return f"{bits:016x}"
 
 
+def _sequence_aware_lexical_similarity(tokens_a: list[str], tokens_b: list[str]) -> float:
+    """Compare ordered token sequences + bigrams rather than orderless set Jaccard (VF-16)."""
+    if not tokens_a or not tokens_b:
+        return 0.0
+    seq_ratio = SequenceMatcher(None, tokens_a, tokens_b).ratio()
+    bigrams_a = set(zip(tokens_a, tokens_a[1:]))
+    bigrams_b = set(zip(tokens_b, tokens_b[1:]))
+    if bigrams_a or bigrams_b:
+        bg_jac = len(bigrams_a & bigrams_b) / max(len(bigrams_a | bigrams_b), 1)
+    else:
+        bg_jac = seq_ratio
+    return 0.55 * seq_ratio + 0.45 * bg_jac
+
+
 class RhythmProvenanceEngine:
-    """Extracts and compares semantic + rhythm + macro-prosody signatures across re-synthesis."""
+    """Extracts and compares sequence-aware content + rhythm + prosody signals across re-synthesis."""
 
     def extract_signature(
         self, audio: np.ndarray, sr: int = 16000, transcript: str = ""
@@ -43,7 +58,6 @@ class RhythmProvenanceEngine:
         y = audio.astype(np.float64, copy=False)
         dur_s = max(len(y) / max(sr, 1), 0.1)
 
-        # 1. Syllable-nucleus Inter-Onset-Interval (IOI) rhythm histogram (8 bins over 0.08..0.80s)
         env = np.abs(signal.hilbert(y)) if len(y) > 32 else np.zeros(1)
         sos = signal.butter(2, 10.0, btype="lowpass", fs=sr, output="sos")
         smooth = signal.sosfilt(sos, env)
@@ -59,7 +73,6 @@ class RhythmProvenanceEngine:
         else:
             hist_norm = [0.0] * 8
 
-        # 2. Macro-prosodic quantized F0 contour (8 temporal segments, relative rise/fall direction)
         f0 = librosa.yin(y.astype(np.float32), fmin=65.0, fmax=400.0, sr=sr, frame_length=1024, hop_length=256)
         valid = f0[(f0 > 70.0) & (f0 < 380.0)]
         contour_bins: list[int] = []
@@ -77,7 +90,6 @@ class RhythmProvenanceEngine:
         else:
             contour_bins = [0] * 8
 
-        # 3. Canonical lexical fingerprint
         tokens = _canonical_tokens(transcript)
         simhash = _simhash(tokens)
 
@@ -94,7 +106,7 @@ class RhythmProvenanceEngine:
         orig: ProvenanceSignature,
         cand: ProvenanceSignature,
         watermark_detected: bool,
-    ) -> dict[str, float | bool]:
+    ) -> dict[str, float | bool | str]:
         a = np.array(orig.ioi_histogram, dtype=np.float64)
         b = np.array(cand.ioi_histogram, dtype=np.float64)
         denom = float(np.linalg.norm(a) * np.linalg.norm(b))
@@ -102,25 +114,31 @@ class RhythmProvenanceEngine:
 
         matches = sum(1 for x, y in zip(orig.pitch_contour_bins, cand.pitch_contour_bins) if x == y)
         prosody_sim = matches / max(len(orig.pitch_contour_bins), 1)
+        lex_sim = _sequence_aware_lexical_similarity(orig.lexical_tokens, cand.lexical_tokens)
 
-        set_a, set_b = set(orig.lexical_tokens), set(cand.lexical_tokens)
-        if set_a or set_b:
-            lex_sim = len(set_a & set_b) / max(len(set_a | set_b), 1)
-        else:
-            # SimHash hamming fallback if tokens empty
-            lex_sim = 0.0
-
-        if set_a and set_b:
+        content_score = lex_sim
+        if orig.lexical_tokens and cand.lexical_tokens:
             combined = 0.55 * lex_sim + 0.30 * rhythm_sim + 0.15 * prosody_sim
         else:
             combined = 0.70 * rhythm_sim + 0.30 * prosody_sim
 
-        # Laundering suspected when acoustic watermark disappeared yet content+rhythm provenance matches
-        laundering_detected = (not watermark_detected) and (combined >= 0.55)
+        # VF-16: Clearly distinguish content similarity from common-origin laundering proof
+        if watermark_detected:
+            evidence = "acoustic_watermark_intact"
+            laundering_suspected = False
+        elif combined >= 0.55:
+            evidence = "high_content_and_cadence_similarity_without_watermark (circumstantial_laundering_indicator)"
+            laundering_suspected = True
+        else:
+            evidence = "no_provenance_link"
+            laundering_suspected = False
+
         return {
             "rhythm_similarity": round(rhythm_sim, 4),
             "prosody_similarity": round(prosody_sim, 4),
             "lexical_similarity": round(lex_sim, 4),
+            "content_similarity_score": round(content_score, 4),
             "combined_provenance_score": round(combined, 4),
-            "laundering_detected": laundering_detected,
+            "origin_laundering_evidence": evidence,
+            "laundering_detected": laundering_suspected,
         }

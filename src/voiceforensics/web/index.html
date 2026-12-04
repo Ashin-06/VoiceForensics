@@ -117,7 +117,7 @@
       document.getElementById('timelineSvg').innerHTML = svg;
     }
     async function runForensics(mode) {
-      const r = await (await fetch(`/api/forensics/demo?mode=${mode}`, { method:'POST' })).json();
+      const r = await (await fetch(`/api/sim/forensics/demo?mode=${mode}`, { method:'POST' })).json();
       renderTimeline(r);
       document.getElementById('forensicsOut').textContent = JSON.stringify(r, null, 2);
     }
@@ -130,7 +130,7 @@
       document.getElementById('forensicsOut').textContent = JSON.stringify(r, null, 2);
     }
     async function runLaunder() {
-      const d = await (await fetch('/api/provenance/launder-demo', { method:'POST' })).json();
+      const d = await (await fetch('/api/sim/provenance/launder-demo', { method:'POST' })).json();
       document.getElementById('launderBody').innerHTML = d.trials.map(t => `
         <tr>
           <td><strong>${t.attack_name}</strong></td>
@@ -153,11 +153,11 @@
       document.getElementById('dictOut').textContent = JSON.stringify(r, null, 2);
     }
     async function runSilence() {
-      const r = await (await fetch('/api/silence/inspect', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({}) })).json();
+      const r = await (await fetch('/api/sim/silence/inspect', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({}) })).json();
       document.getElementById('silenceOut').textContent = JSON.stringify(r, null, 2);
     }
     async function runSideChannel() {
-      const d = await (await fetch('/api/sidechannel/run', { method:'POST' })).json();
+      const d = await (await fetch('/api/sim/sidechannel/run', { method:'POST' })).json();
       const b = d.baseline_vbr, p = d.padded_constant_rate;
       document.getElementById('scSvg').innerHTML = `
         <svg width="100%" viewBox="0 0 740 100" style="background:#080c14;border:1px solid #26344d;border-radius:8px;">
@@ -171,7 +171,7 @@
       document.getElementById('scOut').textContent = JSON.stringify(d, null, 2);
     }
     async function runConsentDemo() {
-      const d = await (await fetch('/api/consent/demo', { method:'POST' })).json();
+      const d = await (await fetch('/api/sim/consent/demo', { method:'POST' })).json();
       document.getElementById('consentOut').textContent = JSON.stringify(d, null, 2);
     }
     runForensics('spliced_hybrid');

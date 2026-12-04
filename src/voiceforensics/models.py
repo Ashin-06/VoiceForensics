@@ -1,4 +1,4 @@
-"""Pydantic v2 models for VoiceForensics & ProvenanceLab."""
+"""Pydantic v2 models for VoiceForensics & ProvenanceLab v2.0."""
 
 from __future__ import annotations
 
@@ -15,11 +15,25 @@ class SegmentForensicScore(BaseModel):
     is_suspicious: bool
 
 
+class SpliceBoundaryEstimate(BaseModel):
+    estimated_boundary_s: float
+    uncertainty_s: float
+    confidence: float = Field(ge=0.0, le=1.0)
+
+
+class CalibrationMetrics(BaseModel):
+    brier_score: float = Field(ge=0.0, le=1.0)
+    expected_calibration_error: float = Field(ge=0.0, le=1.0)
+    evaluation_domain: str
+
+
 class TransformationSignals(BaseModel):
     estimated_bandwidth_hz: float
     telephony_8khz_detected: bool
     lossy_compression_detected: bool
-    estimated_snr_db: float
+    estimated_snr_proxy_db: float
+    f0_delta_jitter_proxy: float = 0.0
+    rms_delta_shimmer_proxy: float = 0.0
     indicators: list[str] = Field(default_factory=list)
 
 
@@ -29,7 +43,9 @@ class ForensicEvidenceReport(BaseModel):
     confidence_level: str
     origin_classification: str
     open_set_novelty_score: float = Field(ge=0.0, le=1.0)
+    calibration: CalibrationMetrics
     transformation_signals: TransformationSignals
+    splice_boundaries: list[SpliceBoundaryEstimate] = Field(default_factory=list)
     suspicious_segments: list[SegmentForensicScore] = Field(default_factory=list)
     segment_timeline: list[SegmentForensicScore] = Field(default_factory=list)
     evidence_findings: list[str] = Field(default_factory=list)
@@ -37,6 +53,7 @@ class ForensicEvidenceReport(BaseModel):
 
 class WatermarkEmbedResult(BaseModel):
     payload_bits: str
+    content_id: str
     snr_db: float
     duration_s: float
     band_hz: tuple[float, float] = (1200.0, 3400.0)
@@ -48,6 +65,7 @@ class WatermarkDetectResult(BaseModel):
     correlation_score: float
     bit_error_rate: float = Field(ge=0.0, le=1.0)
     p_value: float = Field(ge=0.0, le=1.0)
+    sync_offset_frames: int = 0
 
 
 class ProvenanceSignature(BaseModel):
@@ -66,7 +84,9 @@ class LaunderingTrialResult(BaseModel):
     rhythm_similarity: float
     prosody_similarity: float
     lexical_similarity: float
+    content_similarity_score: float
     combined_provenance_score: float
+    origin_laundering_evidence: str
     laundering_detected: bool
     asr_transcript: str = ""
 
@@ -99,6 +119,7 @@ class PronunciationAuditResult(BaseModel):
 
 class SilenceGuardResult(BaseModel):
     allow_transcript: bool
+    action: str = "allow"  # allow | review_uncertain | drop_phantom
     hallucination_risk: float = Field(ge=0.0, le=1.0)
     segment_rms_db: float
     estimated_snr_db: float
@@ -125,6 +146,7 @@ class SideChannelDefenseResult(BaseModel):
 
 
 class SideChannelReport(BaseModel):
+    simulation_mode: str = "synthetic_vbr_archetypes_session_disjoint_cv"
     classes: list[TrafficClassMetrics]
     total_traces: int
     baseline_vbr: SideChannelDefenseResult
@@ -133,7 +155,10 @@ class SideChannelReport(BaseModel):
 
 class ConsentScope(BaseModel):
     allowed_purposes: list[str]
+    allowed_platforms: list[str] = Field(default_factory=lambda: ["voiceforensics_sdk"])
+    commercial_allowed: bool = False
     max_duration_s: float = 30.0
+    max_generations: int = 100
     expires_at: float
 
 
@@ -151,6 +176,8 @@ class CloneRequest(BaseModel):
     consent_id: str
     voice_id: str
     purpose: str
+    platform: str = "voiceforensics_sdk"
+    is_commercial: bool = False
     requested_duration_s: float
     text_to_speak: str
 
@@ -160,6 +187,7 @@ class ConsentDecision(BaseModel):
     reason: str
     violated_checks: list[str] = Field(default_factory=list)
     voiceprint_similarity: float | None = None
+    generations_used: int = 0
     revoked: bool = False
 
 

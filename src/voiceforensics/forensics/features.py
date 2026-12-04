@@ -1,4 +1,4 @@
-"""Multi-signal forensic speech feature extractor (LFCC, silence-floor, jitter, shimmer, bandwidth)."""
+"""Multi-signal forensic speech feature extractor (LFCC + acoustic proxy descriptors)."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ def extract_lfcc(
 
 
 def compute_silence_floor_db(audio: np.ndarray, sr: int = 16000) -> float:
-    """Estimate lowest 10th-percentile frame energy in dBFS (sterile TTS silence < -68 dB)."""
+    """Estimate lowest 10th-percentile frame energy in dBFS."""
     if len(audio) < 320:
         return -80.0
     frame_len = 320
@@ -54,8 +54,8 @@ def compute_silence_floor_db(audio: np.ndarray, sr: int = 16000) -> float:
     return float(20.0 * np.log10(max(floor, 1e-8)))
 
 
-def compute_micro_prosody(audio: np.ndarray, sr: int = 16000) -> tuple[float, float]:
-    """Compute F0 jitter (frame-to-frame pitch diff) and amplitude shimmer proxies."""
+def compute_prosody_variation_proxies(audio: np.ndarray, sr: int = 16000) -> tuple[float, float]:
+    """Compute frame-to-frame F0 delta and RMS delta proxies (VF-05: clearly labeled as proxies)."""
     y = audio.astype(np.float32, copy=False)
     if len(y) < 1024:
         return 0.0, 0.0
@@ -67,13 +67,17 @@ def compute_micro_prosody(audio: np.ndarray, sr: int = 16000) -> tuple[float, fl
     vrms = rms[:m][voiced]
     if len(vf0) < 4:
         return 0.0, 0.0
-    jitter = float(np.mean(np.abs(np.diff(vf0))) / max(float(np.mean(vf0)), 1.0))
-    shimmer = float(np.mean(np.abs(np.diff(vrms))) / max(float(np.mean(vrms)), 1e-4))
-    return jitter, shimmer
+    f0_delta_proxy = float(np.mean(np.abs(np.diff(vf0))) / max(float(np.mean(vf0)), 1.0))
+    rms_delta_proxy = float(np.mean(np.abs(np.diff(vrms))) / max(float(np.mean(vrms)), 1e-4))
+    return f0_delta_proxy, rms_delta_proxy
 
 
-def estimate_bandwidth_and_snr(audio: np.ndarray, sr: int = 16000) -> tuple[float, float]:
-    """Estimate effective 98% spectral bandwidth (Hz) and SNR (dB)."""
+# Backward-compatible alias
+compute_micro_prosody = compute_prosody_variation_proxies
+
+
+def estimate_bandwidth_and_snr_proxy(audio: np.ndarray, sr: int = 16000) -> tuple[float, float]:
+    """Estimate 98% cumulative spectral bandwidth (Hz) and percentile-based SNR proxy (dB)."""
     y = audio.astype(np.float64, copy=False)
     if len(y) < 512:
         return 4000.0, 20.0
@@ -91,19 +95,21 @@ def estimate_bandwidth_and_snr(audio: np.ndarray, sr: int = 16000) -> tuple[floa
     )
     noise_rms = max(float(np.percentile(rms, 10)), 1e-7)
     sig_rms = max(float(np.percentile(rms, 90)), 1e-7)
-    snr_db = float(np.clip(20.0 * np.log10(sig_rms / noise_rms), 0.0, 75.0))
-    return bw_hz, snr_db
+    snr_proxy_db = float(np.clip(20.0 * np.log10(sig_rms / noise_rms), 0.0, 75.0))
+    return bw_hz, snr_proxy_db
+
+
+estimate_bandwidth_and_snr = estimate_bandwidth_and_snr_proxy
 
 
 def extract_forensic_vector(audio: np.ndarray, sr: int = 16000) -> np.ndarray:
-    """Extract combined 41-D forensic feature vector for classification & open-set novelty."""
+    """Extract combined 42-D forensic feature vector for classification & open-set novelty."""
     lfcc = extract_lfcc(audio, sr=sr)
     delta = librosa.feature.delta(lfcc, width=5) if lfcc.shape[1] >= 5 else np.zeros_like(lfcc)
     floor_db = compute_silence_floor_db(audio, sr=sr)
-    jitter, shimmer = compute_micro_prosody(audio, sr=sr)
-    bw_hz, snr_db = estimate_bandwidth_and_snr(audio, sr=sr)
+    f0_proxy, rms_proxy = compute_prosody_variation_proxies(audio, sr=sr)
+    bw_hz, snr_db = estimate_bandwidth_and_snr_proxy(audio, sr=sr)
 
-    # Spectral flatness & high-band energy ratio (>4.5 kHz)
     freqs, psd = signal.welch(audio.astype(np.float64), fs=sr, nperseg=min(1024, max(len(audio), 256)))
     psd = np.maximum(psd, 1e-15)
     geom = float(np.exp(np.mean(np.log(psd))))
@@ -119,8 +125,8 @@ def extract_forensic_vector(audio: np.ndarray, sr: int = 16000) -> np.ndarray:
             np.array(
                 [
                     floor_db / 80.0,
-                    jitter * 10.0,
-                    shimmer * 5.0,
+                    f0_proxy * 10.0,
+                    rms_proxy * 5.0,
                     bw_hz / 8000.0,
                     snr_db / 60.0,
                     flatness,

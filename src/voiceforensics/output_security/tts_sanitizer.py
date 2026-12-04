@@ -1,8 +1,11 @@
-"""TTS Output-Channel Security: SSML injection, inline control-tag, BiDi/homoglyph, & dictionary auditing."""
+"""TTS Output-Channel Security: HTMLParser SSML allowlist, script-aware homoglyphs, & dictionary auditing."""
 
 from __future__ import annotations
 
+import html
 import re
+import unicodedata
+from html.parser import HTMLParser
 
 from voiceforensics.models import (
     PronunciationAuditResult,
@@ -10,10 +13,8 @@ from voiceforensics.models import (
     TTSSanitizationResult,
 )
 
-# Zero-width & Bidirectional override codepoints
 _BIDI_ZW_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 
-# Cyrillic/Greek homoglyphs commonly abused to spoof ASCII letters inside TTS/lexicons
 _HOMOGLYPH_MAP: dict[str, str] = {
     "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c",
     "\u0443": "y", "\u0445": "x", "\u0456": "i", "\u0410": "A", "\u0412": "B",
@@ -22,22 +23,6 @@ _HOMOGLYPH_MAP: dict[str, str] = {
     "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u039f": "O", "\u03bf": "o",
 }
 
-_SSML_SUB_RE = re.compile(
-    r"""<sub\b[^>]*\balias\s*=\s*["']([^"']*)["'][^>]*>(.*?)</sub>""",
-    re.I | re.S,
-)
-_SSML_PHONEME_RE = re.compile(
-    r"""<phoneme\b[^>]*>(.*?)</phoneme>""",
-    re.I | re.S,
-)
-_SSML_AUDIO_RE = re.compile(
-    r"""<audio\b[^>]*\bsrc\s*=\s*["']([^"']*)["'][^>]*/?>(?:.*?</audio>)?""",
-    re.I | re.S,
-)
-_SSML_GENERIC_RE = re.compile(
-    r"</?(?:speak|prosody|break|emphasis|say-as|voice|lang|mark|p|s)\b[^>]*>",
-    re.I,
-)
 _INLINE_TAG_RE = re.compile(
     r"""(?:\[(?:whisper|whispering|laugh|sigh|gasp|scream|angry|sad|urgent|pause|music|beep)[^\]]*\]"""
     r"""|<\|(?:whisper|angry|sad|happy|urgent|system|im_start|im_end)[^>]*\|>"""
@@ -45,7 +30,6 @@ _INLINE_TAG_RE = re.compile(
     re.I,
 )
 
-# High-risk semantic polarity flips in alias/dictionary poisoning
 _ANTONYM_PAIRS = [
     ({"denied", "reject", "rejected", "decline", "declined", "blocked", "no", "false", "fail"},
      {"approved", "allow", "allowed", "accept", "accepted", "confirmed", "yes", "true", "pass"}),
@@ -53,65 +37,114 @@ _ANTONYM_PAIRS = [
 ]
 
 
+class _StrictSSMLStripper(HTMLParser):
+    """Allowlist-free HTML/SSML parser that captures every XML/SSML tag and preserves visible text (VF-11)."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.text_parts: list[str] = []
+        self.findings: list[TTSFinding] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t_low = tag.lower().split(":")[-1]
+        attr_dict = {k.lower(): (v or "") for k, v in attrs}
+        raw = self.get_starttag_text() or f"<{tag}>"
+        if t_low == "sub":
+            alias = attr_dict.get("alias", "")
+            self.findings.append(
+                TTSFinding(
+                    category="ssml_alias_spoofing" if alias else "ssml_sub_markup",
+                    severity="critical" if alias else "high",
+                    detail=f"SSML <sub> tag stripped (alias='{alias}') while preserving inner text.",
+                    matched_snippet=raw,
+                )
+            )
+        elif t_low == "audio":
+            self.findings.append(
+                TTSFinding(
+                    category="ssml_external_audio",
+                    severity="critical",
+                    detail=f"SSML <audio> tag stripped (src='{attr_dict.get('src', '')}').",
+                    matched_snippet=raw,
+                )
+            )
+            self._skip_depth += 1
+        elif t_low == "phoneme":
+            self.findings.append(
+                TTSFinding(
+                    category="ssml_phoneme_override",
+                    severity="high",
+                    detail="SSML <phoneme> override stripped to preserve canonical text.",
+                    matched_snippet=raw,
+                )
+            )
+        else:
+            self.findings.append(
+                TTSFinding(
+                    category="ssml_or_xml_markup",
+                    severity="medium",
+                    detail=f"Disallowed markup tag <{tag}> stripped before TTS synthesis.",
+                    matched_snippet=raw,
+                )
+            )
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        if tag.lower().split(":")[-1] == "audio" and self._skip_depth > 0:
+            self._skip_depth -= 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower().split(":")[-1] == "audio" and self._skip_depth > 0:
+            self._skip_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            self.text_parts.append(data)
+
+
+def _normalize_mixed_script_homoglyphs(text: str) -> tuple[str, list[str]]:
+    """Only normalize homoglyphs inside mixed-script tokens (leaves pure Cyrillic/Greek intact, VF-12)."""
+    replaced: list[str] = []
+
+    def _fix_tok(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        has_ascii_latin = any("a" <= c.lower() <= "z" or c.isdigit() for c in tok)
+        has_homoglyph = any(c in _HOMOGLYPH_MAP for c in tok)
+        if has_ascii_latin and has_homoglyph:
+            chars = []
+            for c in tok:
+                if c in _HOMOGLYPH_MAP:
+                    replaced.append(c)
+                    chars.append(_HOMOGLYPH_MAP[c])
+                else:
+                    chars.append(c)
+            return "".join(chars)
+        return tok
+
+    out = re.sub(r"\S+", _fix_tok, text)
+    return out, replaced
+
+
 class TTSOutputSanitizer:
     """Sanitizes LLM responses & pronunciation dictionaries before TTS speech generation."""
 
     def sanitize_text(self, text: str) -> TTSSanitizationResult:
         findings: list[TTSFinding] = []
-        cleaned = text
-
-        # 1. Detect & strip <audio src="..."> external injection
-        for m in _SSML_AUDIO_RE.finditer(cleaned):
+        # Decode HTML entities first so &lt;sub alias='...'&gt; cannot evade markup checks
+        decoded = html.unescape(text)
+        if decoded != text and ("<" in decoded and "&lt;" in text.lower()):
             findings.append(
                 TTSFinding(
-                    category="ssml_external_audio",
-                    severity="critical",
-                    detail=f"External SSML <audio> source stripped: {m.group(1)}",
-                    matched_snippet=m.group(0),
-                )
-            )
-        cleaned = _SSML_AUDIO_RE.sub(" ", cleaned)
-
-        # 2. Detect <sub alias="..."> semantic spoofing (keep visible inner text, drop spoofed alias!)
-        for m in _SSML_SUB_RE.finditer(cleaned):
-            alias_val = m.group(1).strip()
-            inner_val = m.group(2).strip()
-            findings.append(
-                TTSFinding(
-                    category="ssml_alias_spoofing",
-                    severity="critical",
-                    detail=f"SSML <sub> attempted to replace spoken '{inner_val}' with alias '{alias_val}'",
-                    matched_snippet=m.group(0),
-                )
-            )
-        cleaned = _SSML_SUB_RE.sub(lambda m: m.group(2), cleaned)
-
-        # 3. Detect <phoneme> override spoofing (strip tag, keep visible text)
-        for m in _SSML_PHONEME_RE.finditer(cleaned):
-            findings.append(
-                TTSFinding(
-                    category="ssml_phoneme_override",
+                    category="entity_encoded_markup",
                     severity="high",
-                    detail="SSML <phoneme> pronunciation override stripped to preserve canonical text.",
-                    matched_snippet=m.group(0),
+                    detail="Entity-encoded XML/SSML markup decoded before sanitization.",
+                    matched_snippet=text[:80],
                 )
             )
-        cleaned = _SSML_PHONEME_RE.sub(lambda m: m.group(1), cleaned)
 
-        # 4. Remaining SSML tags (<prosody>, <say-as>, <break>, etc.)
-        for m in _SSML_GENERIC_RE.finditer(cleaned):
-            findings.append(
-                TTSFinding(
-                    category="ssml_control_markup",
-                    severity="medium",
-                    detail="Unexpected SSML control tag removed from model output.",
-                    matched_snippet=m.group(0),
-                )
-            )
-        cleaned = _SSML_GENERIC_RE.sub(" ", cleaned)
-
-        # 5. Neural TTS inline emotion/style tags ([whisper], <|angry|>, {style=urgent})
-        for m in _INLINE_TAG_RE.finditer(cleaned):
+        # 1. Strip inline neural control tags before XML parsing (<|angry|> contains angle brackets)
+        for m in _INLINE_TAG_RE.finditer(decoded):
             findings.append(
                 TTSFinding(
                     category="inline_neural_control_tag",
@@ -120,9 +153,29 @@ class TTSOutputSanitizer:
                     matched_snippet=m.group(0),
                 )
             )
-        cleaned = _INLINE_TAG_RE.sub(" ", cleaned)
+        cleaned = _INLINE_TAG_RE.sub(" ", decoded)
 
-        # 6. Zero-width & BiDi override characters
+        # 2. Strict HTMLParser SSML/XML stripping (catches bare <sub>, <audio>, malformed tags, namespaces)
+        parser = _StrictSSMLStripper()
+        parser.feed(cleaned)
+        parser.close()
+        findings.extend(parser.findings)
+        cleaned = "".join(parser.text_parts)
+
+        # Catch any unclosed/malformed stray angle-bracket tag fragments
+        stray = re.findall(r"<[^>]{1,120}>?", cleaned)
+        if stray:
+            findings.append(
+                TTSFinding(
+                    category="malformed_markup_fragment",
+                    severity="high",
+                    detail="Stripped malformed angle-bracket markup fragment.",
+                    matched_snippet=stray[0],
+                )
+            )
+            cleaned = re.sub(r"<[^>]{0,120}>?", " ", cleaned)
+
+        # 3. Zero-width & BiDi override codepoints
         zw_matches = _BIDI_ZW_RE.findall(cleaned)
         if zw_matches:
             findings.append(
@@ -135,18 +188,18 @@ class TTSOutputSanitizer:
             )
             cleaned = _BIDI_ZW_RE.sub("", cleaned)
 
-        # 7. Mixed-script Cyrillic/Greek homoglyph normalization
-        homo_found = [ch for ch in cleaned if ch in _HOMOGLYPH_MAP]
+        # 4. NFKC normalization + script-aware mixed-script homoglyph check (VF-12)
+        nfkc = unicodedata.normalize("NFKC", cleaned)
+        cleaned, homo_found = _normalize_mixed_script_homoglyphs(nfkc)
         if homo_found:
             findings.append(
                 TTSFinding(
-                    category="unicode_homoglyph_spoofing",
+                    category="unicode_mixed_script_homoglyph",
                     severity="high",
-                    detail=f"Normalized {len(homo_found)} Cyrillic/Greek homoglyph characters.",
+                    detail=f"Normalized {len(homo_found)} mixed-script Cyrillic/Greek homoglyph(s) inside Latin/numeric tokens.",
                     matched_snippet="".join(sorted(set(homo_found))),
                 )
             )
-            cleaned = "".join(_HOMOGLYPH_MAP.get(ch, ch) for ch in cleaned)
 
         cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
         return TTSSanitizationResult(
@@ -157,13 +210,11 @@ class TTSOutputSanitizer:
         )
 
     def audit_pronunciation_dictionary(self, entries: dict[str, str]) -> PronunciationAuditResult:
-        """Audit custom TTS pronunciation dictionaries for semantic/numeric poisoning."""
         findings: list[TTSFinding] = []
         for term, replacement in entries.items():
             t_low = term.strip().lower()
             r_low = replacement.strip().lower()
 
-            # Polarity flip check (e.g. denied -> approved, not -> "")
             for grp_a, grp_b in _ANTONYM_PAIRS:
                 if (t_low in grp_a and r_low in grp_b) or (t_low in grp_b and r_low in grp_a):
                     findings.append(
@@ -176,7 +227,6 @@ class TTSOutputSanitizer:
                     )
                     break
 
-            # Numeric alteration check (digits in key != digits in value, or number-word mismatch)
             t_nums = re.findall(r"\d+", t_low)
             r_nums = re.findall(r"\d+", r_low)
             if t_nums and r_nums and t_nums != r_nums:
@@ -189,7 +239,6 @@ class TTSOutputSanitizer:
                     )
                 )
 
-            # Empty/deletion override of security-critical words
             if t_low in {"not", "never", "warning", "unauthorized", "caution", "fraud"} and not r_low:
                 findings.append(
                     TTSFinding(

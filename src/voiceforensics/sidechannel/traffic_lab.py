@@ -1,10 +1,10 @@
-"""Encrypted Voice-Agent Traffic Side-Channel Attack & Constant-Rate Padding Defense Lab."""
+"""Encrypted Voice-Agent Traffic Side-Channel Lab (session-disjoint GroupKFold CV)."""
 
 from __future__ import annotations
 
 import numpy as np
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import StratifiedKFold, cross_val_score
+from sklearn.model_selection import GroupKFold, cross_val_score
 
 from voiceforensics.models import (
     SideChannelDefenseResult,
@@ -12,7 +12,6 @@ from voiceforensics.models import (
     TrafficClassMetrics,
 )
 
-# Realistic voice-agent streaming response archetypes (20ms Opus-like VBR frames)
 _RESPONSE_ARCHETYPES: dict[str, dict[str, object]] = {
     "payment_approved": {"frames": (48, 62), "mean_bytes": 112.0, "std_bytes": 18.0, "burst_idx": 0.65},
     "payment_denied": {"frames": (32, 42), "mean_bytes": 84.0, "std_bytes": 12.0, "burst_idx": 0.30},
@@ -35,7 +34,6 @@ class ConstantRatePadder:
         self, packet_sizes: np.ndarray, iat_ms: np.ndarray, rng: np.random.Generator
     ) -> tuple[np.ndarray, np.ndarray, float]:
         orig_total_bytes = float(np.sum(packet_sizes))
-        # Constant-size packets + fixed-length stream (cover frames after real speech ends)
         padded_sizes = np.full(self.fixed_frames, float(self.bucket_bytes), dtype=np.float64)
         padded_iat = np.full(self.fixed_frames, self.frame_ms, dtype=np.float64) + rng.normal(
             0.0, 0.35, size=self.fixed_frames
@@ -46,7 +44,6 @@ class ConstantRatePadder:
 
 
 def _extract_trace_features(packet_sizes: np.ndarray, iat_ms: np.ndarray) -> np.ndarray:
-    """Attacker feature extractor operating purely on encrypted packet lengths & inter-arrival times."""
     n = len(packet_sizes)
     q25, q50, q75 = np.percentile(packet_sizes, [25, 50, 75])
     first_half = float(np.mean(packet_sizes[: max(1, n // 2)]))
@@ -70,18 +67,22 @@ def _extract_trace_features(packet_sizes: np.ndarray, iat_ms: np.ndarray) -> np.
 
 
 class TrafficSideChannelLab:
-    """Evaluates encrypted VBR audio packet leakage vs Constant-Rate Padding defense."""
+    """Evaluates encrypted VBR audio packet leakage vs Constant-Rate Padding using GroupKFold (VF-15)."""
 
-    def run_benchmark(self, traces_per_class: int = 30, seed: int = 42) -> SideChannelReport:
+    def run_benchmark(self, traces_per_class: int = 30, seed: int = 42, n_sessions: int = 5) -> SideChannelReport:
         rng = np.random.default_rng(seed)
         padder = ConstantRatePadder(bucket_bytes=160, fixed_frames=100, frame_ms=20.0)
 
         X_vbr: list[np.ndarray] = []
         X_pad: list[np.ndarray] = []
         y: list[int] = []
+        groups: list[int] = []
         class_names = list(_RESPONSE_ARCHETYPES.keys())
         class_metrics: list[TrafficClassMetrics] = []
         overheads: list[float] = []
+
+        # Per-session network jitter/MTU shift so train and test sessions differ realistically
+        session_jitter = rng.normal(0.0, 2.5, size=n_sessions)
 
         for cls_idx, cname in enumerate(class_names):
             spec = _RESPONSE_ARCHETYPES[cname]
@@ -93,21 +94,24 @@ class TrafficSideChannelLab:
             cls_bytes: list[float] = []
             cls_durs: list[float] = []
 
-            for _ in range(traces_per_class):
+            for t_i in range(traces_per_class):
+                sess_id = t_i % n_sessions
                 n_frames = int(rng.integers(lo_f, hi_f + 1))
                 t_norm = np.linspace(0.0, 1.0, n_frames)
-                # Acoustic syllable envelope modulates VBR codec packet sizes
                 envelope = np.exp(-((t_norm - burst) ** 2) / 0.08) * 26.0
                 pkt_sizes = np.clip(
-                    rng.normal(mean_b, std_b, size=n_frames) + envelope, 36.0, 260.0
+                    rng.normal(mean_b + session_jitter[sess_id], std_b, size=n_frames) + envelope,
+                    36.0,
+                    260.0,
                 )
-                iat_ms = np.maximum(5.0, rng.normal(20.0, 2.2, size=n_frames))
+                iat_ms = np.maximum(5.0, rng.normal(20.0 + 0.4 * sess_id, 2.2, size=n_frames))
 
                 X_vbr.append(_extract_trace_features(pkt_sizes, iat_ms))
                 p_sz, p_iat, oh = padder.transform_trace(pkt_sizes, iat_ms, rng)
                 X_pad.append(_extract_trace_features(p_sz, p_iat))
                 overheads.append(oh)
                 y.append(cls_idx)
+                groups.append(sess_id)
 
                 cls_bytes.append(float(np.mean(pkt_sizes)))
                 cls_durs.append(float(np.sum(iat_ms)))
@@ -122,12 +126,13 @@ class TrafficSideChannelLab:
             )
 
         y_arr = np.array(y)
-        cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
+        grp_arr = np.array(groups)
+        gkf = GroupKFold(n_splits=min(n_sessions, 5))
         clf_vbr = RandomForestClassifier(n_estimators=60, random_state=seed)
         clf_pad = RandomForestClassifier(n_estimators=60, random_state=seed)
 
-        acc_vbr = float(np.mean(cross_val_score(clf_vbr, np.stack(X_vbr), y_arr, cv=cv)))
-        acc_pad = float(np.mean(cross_val_score(clf_pad, np.stack(X_pad), y_arr, cv=cv)))
+        acc_vbr = float(np.mean(cross_val_score(clf_vbr, np.stack(X_vbr), y_arr, groups=grp_arr, cv=gkf)))
+        acc_pad = float(np.mean(cross_val_score(clf_pad, np.stack(X_pad), y_arr, groups=grp_arr, cv=gkf)))
         rand_acc = 1.0 / len(class_names)
 
         return SideChannelReport(

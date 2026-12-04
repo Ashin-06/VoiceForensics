@@ -1,44 +1,74 @@
-"""Segment-level & open-set forensic analyzer with splice localization & transformation detection."""
+"""Calibrated segment-level & open-set forensic analyzer with fine-grained splice localization."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import IsolationForest
 from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import brier_score_loss
+from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 
-from voiceforensics.audio_io import generate_natural_like_speech, generate_synthetic_like_speech
+from voiceforensics.audio_io import (
+    generate_natural_like_speech,
+    generate_synthetic_like_speech,
+    load_audio,
+)
 from voiceforensics.forensics.degradation import apply_g711_ulaw_8khz, apply_noise
 from voiceforensics.forensics.features import (
-    compute_micro_prosody,
+    compute_prosody_variation_proxies,
     compute_silence_floor_db,
-    estimate_bandwidth_and_snr,
+    estimate_bandwidth_and_snr_proxy,
     extract_forensic_vector,
 )
 from voiceforensics.models import (
+    CalibrationMetrics,
     ForensicEvidenceReport,
     SegmentForensicScore,
+    SpliceBoundaryEstimate,
     TransformationSignals,
 )
 
 
+def _compute_ece(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 8) -> float:
+    bins = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    n = max(len(y_true), 1)
+    for lo, hi in zip(bins[:-1], bins[1:]):
+        mask = (y_prob >= lo) & (y_prob <= hi if hi == 1.0 else y_prob < hi)
+        if np.any(mask):
+            ece += (float(np.sum(mask)) / n) * abs(float(np.mean(y_true[mask])) - float(np.mean(y_prob[mask])))
+    return round(float(ece), 4)
+
+
 class VoiceForensicAnalyzer:
-    """Calibrated multi-signal speech forensic analyzer supporting open-set novelty & splice localization."""
+    """Calibrated multi-signal speech forensic analyzer supporting open-set OOD decoupling & fine splice localization."""
 
     def __init__(self, sr: int = 16000) -> None:
         self.sr = sr
         self.scaler = StandardScaler()
-        self.clf = LogisticRegression(max_iter=500, random_state=42)
-        self.ood = IsolationForest(contamination=0.05, random_state=42)
+        self.clf: CalibratedClassifierCV | LogisticRegression = CalibratedClassifierCV(
+            LogisticRegression(max_iter=500, random_state=42),
+            method="sigmoid",
+            cv=3,
+        )
+        self._train_ref_X: np.ndarray = np.zeros((1, 42), dtype=np.float64)
+        self.calibration = CalibrationMetrics(
+            brier_score=0.0,
+            expected_calibration_error=0.0,
+            evaluation_domain="synthetic_acoustic_priors",
+        )
         self._fit_calibrated_baseline()
 
     def _fit_calibrated_baseline(self) -> None:
-        """Fit baseline on natural-like vs synthetic-like speech + PSTN/noisy variants."""
         X_list: list[np.ndarray] = []
         y_list: list[int] = []
         human_feats: list[np.ndarray] = []
 
-        for seed in range(10):
+        for seed in range(14):
             nat = generate_natural_like_speech(2.5, self.sr, seed=seed)
             syn = generate_synthetic_like_speech(2.5, self.sr, seed=seed + 100)
             for aug_nat in (nat, apply_g711_ulaw_8khz(nat, self.sr), apply_noise(nat, 18.0, seed=seed)):
@@ -46,29 +76,128 @@ class VoiceForensicAnalyzer:
                 X_list.append(fv)
                 y_list.append(0)
                 human_feats.append(fv)
+                # Also include 1.0s window samples matching inference window length
+                fv_w = extract_forensic_vector(aug_nat[: self.sr], self.sr)
+                X_list.append(fv_w)
+                y_list.append(0)
             for aug_syn in (syn, apply_g711_ulaw_8khz(syn, self.sr), apply_noise(syn, 18.0, seed=seed)):
                 fv = extract_forensic_vector(aug_syn, self.sr)
                 X_list.append(fv)
                 y_list.append(1)
+                fv_w = extract_forensic_vector(aug_syn[: self.sr], self.sr)
+                X_list.append(fv_w)
+                y_list.append(1)
 
-        self.fit_examples(np.stack(X_list), np.array(y_list), np.stack(human_feats))
+        self.fit_examples(
+            np.stack(X_list),
+            np.array(y_list),
+            np.stack(human_feats),
+            evaluation_domain="synthetic_acoustic_priors",
+        )
+
+    def fit_from_directories(self, human_dir: str | Path, synthetic_dir: str | Path) -> CalibrationMetrics:
+        """Fit and calibrate detector on real user-supplied human & synthetic speech directories (VF-01)."""
+        X_list: list[np.ndarray] = []
+        y_list: list[int] = []
+        human_feats: list[np.ndarray] = []
+
+        for p in sorted(Path(human_dir).glob("*")):
+            if p.suffix.lower() in {".wav", ".mp3", ".flac", ".ogg"}:
+                a, s = load_audio(p, target_sr=self.sr)
+                fv = extract_forensic_vector(a, s)
+                X_list.append(fv)
+                y_list.append(0)
+                human_feats.append(fv)
+        for p in sorted(Path(synthetic_dir).glob("*")):
+            if p.suffix.lower() in {".wav", ".mp3", ".flac", ".ogg"}:
+                a, s = load_audio(p, target_sr=self.sr)
+                X_list.append(extract_forensic_vector(a, s))
+                y_list.append(1)
+
+        if len(X_list) < 10 or len(set(y_list)) < 2:
+            raise ValueError("Need at least 10 total files across both human and synthetic classes.")
+
+        self.fit_examples(
+            np.stack(X_list),
+            np.array(y_list),
+            np.stack(human_feats),
+            evaluation_domain="user_fitted_real_dataset",
+        )
+        return self.calibration
 
     def fit_examples(
-        self, X: np.ndarray, y: np.ndarray, in_distribution_X: np.ndarray | None = None
+        self,
+        X: np.ndarray,
+        y: np.ndarray,
+        in_distribution_X: np.ndarray | None = None,
+        evaluation_domain: str = "synthetic_acoustic_priors",
     ) -> None:
-        Xs = self.scaler.fit_transform(X)
-        self.clf.fit(Xs, y)
-        ood_src = self.scaler.transform(in_distribution_X if in_distribution_X is not None else X)
-        self.ood.fit(ood_src)
+        X_tr, X_val, y_tr, y_val = train_test_split(X, y, test_size=0.25, stratify=y, random_state=42)
+        Xs_tr = self.scaler.fit_transform(X_tr)
+        Xs_val = self.scaler.transform(X_val)
+
+        if len(y_tr) >= 12 and min(np.bincount(y_tr)) >= 3:
+            self.clf = CalibratedClassifierCV(
+                LogisticRegression(max_iter=500, random_state=42),
+                method="sigmoid",
+                cv=3,
+            )
+        else:
+            self.clf = LogisticRegression(max_iter=500, random_state=42)
+        self.clf.fit(Xs_tr, y_tr)
+
+        probs_val = self.clf.predict_proba(Xs_val)[:, 1]
+        brier = round(float(brier_score_loss(y_val, probs_val)), 4)
+        ece = _compute_ece(y_val, probs_val)
+        self.calibration = CalibrationMetrics(
+            brier_score=brier,
+            expected_calibration_error=ece,
+            evaluation_domain=evaluation_domain,
+        )
+
+        # Store standardized training manifold for open-set nearest-neighbor novelty (VF-03)
+        self._train_ref_X = Xs_tr
 
     def _score_chunk(self, chunk: np.ndarray) -> tuple[float, float, np.ndarray]:
         fv = extract_forensic_vector(chunk, self.sr)
         fvs = self.scaler.transform(fv.reshape(1, -1))
         prob = float(self.clf.predict_proba(fvs)[0, 1])
-        # decision_function > 0 means inlier; < 0 means OOD / unseen generator
-        raw_df = float(self.ood.decision_function(fvs)[0])
-        novelty = float(np.clip(0.5 - raw_df * 2.5, 0.0, 1.0))
+        min_z_dist = float(np.min(np.linalg.norm(self._train_ref_X - fvs[0], axis=1)))
+        novelty = float(np.clip((min_z_dist - 2.0) / 12.0, 0.0, 1.0))
         return prob, novelty, fvs[0]
+
+    def _refine_splice_boundary(
+        self, audio: np.ndarray, sr: int, coarse_start_s: float, coarse_end_s: float
+    ) -> SpliceBoundaryEstimate:
+        """Fine 0.25s window / 0.05s hop scan across a splice transition band (VF-04)."""
+        s_i = max(0, int((coarse_start_s - 0.5) * sr))
+        e_i = min(len(audio), int((coarse_end_s + 0.5) * sr))
+        win_n = max(int(0.25 * sr), 512)
+        hop_n = max(int(0.05 * sr), 160)
+        if e_i - s_i <= win_n:
+            mid = round(0.5 * (coarse_start_s + coarse_end_s), 3)
+            return SpliceBoundaryEstimate(estimated_boundary_s=mid, uncertainty_s=0.25, confidence=0.5)
+
+        times: list[float] = []
+        probs: list[float] = []
+        for pos in range(s_i, e_i - win_n + 1, hop_n):
+            p, _, _ = self._score_chunk(audio[pos : pos + win_n])
+            times.append((pos + win_n * 0.5) / sr)
+            probs.append(p)
+
+        if len(probs) < 2:
+            mid = round(0.5 * (coarse_start_s + coarse_end_s), 3)
+            return SpliceBoundaryEstimate(estimated_boundary_s=mid, uncertainty_s=0.25, confidence=0.5)
+
+        diffs = np.abs(np.diff(probs))
+        best_idx = int(np.argmax(diffs))
+        est_t = round(0.5 * (times[best_idx] + times[best_idx + 1]), 3)
+        jump = float(diffs[best_idx])
+        return SpliceBoundaryEstimate(
+            estimated_boundary_s=est_t,
+            uncertainty_s=0.125,
+            confidence=round(float(np.clip(0.45 + jump, 0.0, 0.99)), 4),
+        )
 
     def analyze(
         self,
@@ -78,9 +207,9 @@ class VoiceForensicAnalyzer:
         hop_s: float = 0.5,
     ) -> ForensicEvidenceReport:
         dur_s = round(len(audio) / max(sr, 1), 3)
-        bw_hz, snr_db = estimate_bandwidth_and_snr(audio, sr)
+        bw_hz, snr_db = estimate_bandwidth_and_snr_proxy(audio, sr)
         floor_db = compute_silence_floor_db(audio, sr)
-        jitter, shimmer = compute_micro_prosody(audio, sr)
+        f0_proxy, rms_proxy = compute_prosody_variation_proxies(audio, sr)
 
         telephony_detected = bw_hz < 3850.0
         compression_detected = bw_hz < 5600.0
@@ -91,7 +220,7 @@ class VoiceForensicAnalyzer:
             indicators.append("lossy_high_freq_cutoff")
         if floor_db < -62.0:
             indicators.append("sterile_digital_silence_floor")
-        if jitter < 0.014:
+        if f0_proxy < 0.014:
             indicators.append("hyper_regular_f0_periodicity")
         if snr_db < 18.0:
             indicators.append("elevated_background_noise")
@@ -100,11 +229,12 @@ class VoiceForensicAnalyzer:
             estimated_bandwidth_hz=round(bw_hz, 1),
             telephony_8khz_detected=telephony_detected,
             lossy_compression_detected=compression_detected,
-            estimated_snr_db=round(snr_db, 2),
+            estimated_snr_proxy_db=round(snr_db, 2),
+            f0_delta_jitter_proxy=round(f0_proxy, 5),
+            rms_delta_shimmer_proxy=round(rms_proxy, 5),
             indicators=indicators,
         )
 
-        # Sliding-window segment forensics & splice-boundary anomaly detection
         win_n = max(int(window_s * sr), 1024)
         hop_n = max(int(hop_s * sr), 512)
         timeline: list[SegmentForensicScore] = []
@@ -141,19 +271,25 @@ class VoiceForensicAnalyzer:
                 )
             )
 
-        # Propagate boundary anomaly into suspicious flag if one half looks synthetic and other human
         probs = [s.synthetic_probability for s in timeline]
         mean_prob = float(np.mean(probs))
         max_prob = float(np.max(probs))
         min_prob = float(np.min(probs))
         max_novelty = float(np.max([s.open_set_novelty for s in timeline]))
         suspicious = [s for s in timeline if s.is_suspicious]
+        splice_boundaries: list[SpliceBoundaryEstimate] = []
 
-        # Classify origin
+        # VF-03: Decouple OOD novelty from synthetic verdict before asserting likely_synthetic!
         if (max_prob - min_prob >= 0.45) and 0 < len(suspicious) < len(timeline):
             origin = "spliced_hybrid"
             overall_prob = round(max_prob, 4)
-        elif max_novelty >= 0.72 and 0.30 <= mean_prob <= 0.70:
+            # Find coarse transition indices
+            for i in range(1, len(timeline)):
+                if abs(timeline[i].synthetic_probability - timeline[i - 1].synthetic_probability) >= 0.35:
+                    splice_boundaries.append(
+                        self._refine_splice_boundary(audio, sr, timeline[i - 1].end_s - 0.5, timeline[i].start_s + 0.5)
+                    )
+        elif max_novelty >= 0.65:
             origin = "uncertain_open_set"
             overall_prob = round(mean_prob, 4)
         elif mean_prob >= 0.55:
@@ -164,7 +300,7 @@ class VoiceForensicAnalyzer:
             overall_prob = round(mean_prob, 4)
 
         dist_from_mid = abs(overall_prob - 0.5)
-        if max_novelty >= 0.75:
+        if origin == "uncertain_open_set":
             conf_level = "low_open_set_shift"
         elif dist_from_mid >= 0.30 and not telephony_detected:
             conf_level = "high"
@@ -174,16 +310,17 @@ class VoiceForensicAnalyzer:
             conf_level = "low"
 
         findings: list[str] = [
-            f"Estimated bandwidth: {bw_hz:.0f} Hz, SNR: {snr_db:.1f} dB, silence floor: {floor_db:.1f} dBFS.",
-            f"Micro-prosody F0 jitter={jitter:.4f}, amplitude shimmer={shimmer:.4f}.",
+            f"Model calibration domain: {self.calibration.evaluation_domain} (Brier={self.calibration.brier_score}, ECE={self.calibration.expected_calibration_error}).",
+            f"Estimated bandwidth: {bw_hz:.0f} Hz, SNR proxy: {snr_db:.1f} dB, silence floor: {floor_db:.1f} dBFS.",
+            f"Prosody proxies: F0_delta={f0_proxy:.4f}, RMS_delta={rms_proxy:.4f}.",
         ]
         if origin == "spliced_hybrid":
             spans = ", ".join(f"{s.start_s:.1f}-{s.end_s:.1f}s" for s in suspicious[:4])
             findings.append(f"Spliced hybrid audio suspected across intervals: {spans}.")
         if telephony_detected:
             findings.append("8 kHz PSTN / telephony band-limiting detected; confidence calibrated accordingly.")
-        if max_novelty >= 0.70:
-            findings.append("Open-set acoustic shift detected (distribution differs from enrolled generator priors).")
+        if origin == "uncertain_open_set":
+            findings.append("Out-of-distribution audio detected; decoupled from synthetic verdict as uncertain_open_set.")
 
         return ForensicEvidenceReport(
             duration_s=dur_s,
@@ -191,7 +328,9 @@ class VoiceForensicAnalyzer:
             confidence_level=conf_level,
             origin_classification=origin,
             open_set_novelty_score=round(max_novelty, 4),
+            calibration=self.calibration,
             transformation_signals=trans_signals,
+            splice_boundaries=splice_boundaries,
             suspicious_segments=suspicious,
             segment_timeline=timeline,
             evidence_findings=findings,

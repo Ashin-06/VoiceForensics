@@ -1,14 +1,17 @@
-"""ConsentGuard: Cryptographic Runtime Consent Verification & Revocation for Voice Cloning."""
+"""ConsentGuard: Cryptographic Runtime Consent Verification, Biometric Binding & Revocation Engine."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+import os
+import secrets
 import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from html import unescape as _unused  # noqa: F401
 from pathlib import Path
 from typing import Iterator
 
@@ -49,18 +52,30 @@ def _cosine(a: list[float], b: list[float]) -> float:
 
 
 class ConsentGuard:
-    """Enforces signed, scoped, revocable, voiceprint-bound consent on every TTS clone request."""
+    """Enforces signed, scoped, revocable, biometric-bound consent on every TTS clone request (VF-08..10)."""
 
     def __init__(
         self,
         db_path: str | Path = ":memory:",
-        signing_secret: str = "consentguard-runtime-secret",
+        signing_secret: str | None = None,
         voiceprint_threshold: float = 0.88,
+        require_biometric: bool = True,
     ) -> None:
         self.db_path = str(db_path)
         self._is_memory = self.db_path == ":memory:"
-        self._secret = signing_secret.encode("utf-8")
+        env_sec = os.environ.get("VOICEFORENSICS_CONSENT_SECRET")
+        if signing_secret is not None:
+            resolved = signing_secret
+            self.secret_source = "explicit"
+        elif env_sec:
+            resolved = env_sec
+            self.secret_source = "env"
+        else:
+            resolved = secrets.token_hex(32)
+            self.secret_source = "ephemeral_random"
+        self._secret = resolved.encode("utf-8")
         self.voiceprint_threshold = voiceprint_threshold
+        self.require_biometric = require_biometric
         if not self._is_memory:
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._mem_conn = duckdb.connect(":memory:") if self._is_memory else None
@@ -85,6 +100,14 @@ class ConsentGuard:
                     consent_id VARCHAR PRIMARY KEY,
                     revoked_at VARCHAR NOT NULL,
                     reason VARCHAR NOT NULL
+                )
+                """
+            )
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS consent_usage (
+                    consent_id VARCHAR PRIMARY KEY,
+                    generations_used INTEGER NOT NULL
                 )
                 """
             )
@@ -118,7 +141,10 @@ class ConsentGuard:
         reference_audio: np.ndarray,
         sr: int = 16000,
         allowed_purposes: list[str] | None = None,
+        allowed_platforms: list[str] | None = None,
+        commercial_allowed: bool = False,
         max_duration_s: float = 30.0,
+        max_generations: int = 100,
         ttl_seconds: float = 3600.0,
     ) -> SignedConsentRecord:
         cid = f"cg-{uuid.uuid4().hex[:8]}"
@@ -126,7 +152,10 @@ class ConsentGuard:
         emb = extract_voiceprint(reference_audio, sr)
         scope = ConsentScope(
             allowed_purposes=allowed_purposes or ["personal_narration"],
+            allowed_platforms=allowed_platforms or ["voiceforensics_sdk"],
+            commercial_allowed=commercial_allowed,
             max_duration_s=max_duration_s,
+            max_generations=max_generations,
             expires_at=round(now + ttl_seconds, 3),
         )
         sig = self._sign_record(cid, voice_id, speaker_name, emb, scope, now)
@@ -156,6 +185,21 @@ class ConsentGuard:
             ).fetchone()
         return row is not None
 
+    def _get_and_increment_usage(self, consent_id: str, increment: bool) -> int:
+        with self._conn() as con:
+            row = con.execute(
+                "SELECT generations_used FROM consent_usage WHERE consent_id = ?",
+                [consent_id],
+            ).fetchone()
+            used = int(row[0]) if row else 0
+            if increment:
+                used += 1
+                con.execute(
+                    "INSERT OR REPLACE INTO consent_usage VALUES (?, ?)",
+                    [consent_id, used],
+                )
+        return used
+
     def authorize_generation(
         self,
         record: SignedConsentRecord,
@@ -165,7 +209,6 @@ class ConsentGuard:
     ) -> ConsentDecision:
         violated: list[str] = []
 
-        # 1. Cryptographic signature check
         expected_sig = self._sign_record(
             record.consent_id,
             record.voice_id,
@@ -177,36 +220,45 @@ class ConsentGuard:
         if not hmac.compare_digest(expected_sig, record.signature):
             violated.append("INVALID_CONSENT_SIGNATURE")
 
-        # 2. Binding IDs match
         if request.consent_id != record.consent_id or request.voice_id != record.voice_id:
             violated.append("VOICE_OR_CONSENT_ID_MISMATCH")
 
-        # 3. Expiration check
         if time.time() > record.scope.expires_at:
             violated.append("CONSENT_EXPIRED")
 
-        # 4. Revocation check
         revoked = self.is_revoked(record.consent_id)
         if revoked:
             violated.append("CONSENT_REVOKED")
 
-        # 5. Purpose scope check (blocks cross-purpose misuse e.g. personal -> commercial_ad)
         if request.purpose not in record.scope.allowed_purposes:
             violated.append(f"PURPOSE_OUT_OF_SCOPE:{request.purpose}")
 
-        # 6. Max duration check
+        if request.platform not in record.scope.allowed_platforms:
+            violated.append(f"PLATFORM_NOT_AUTHORIZED:{request.platform}")
+
+        if request.is_commercial and not record.scope.commercial_allowed:
+            violated.append("COMMERCIAL_USE_PROHIBITED")
+
         if request.requested_duration_s > record.scope.max_duration_s:
             violated.append("DURATION_EXCEEDS_CONSENT_LIMIT")
 
-        # 7. Biometric voiceprint match on candidate reference audio (blocks third-party podcast audio)
+        used_before = self._get_and_increment_usage(record.consent_id, increment=False)
+        if used_before >= record.scope.max_generations:
+            violated.append("MAX_GENERATIONS_EXCEEDED")
+
+        # VF-09: Mandatory biometric voiceprint verification when require_biometric=True
         sim: float | None = None
-        if candidate_reference_audio is not None:
+        if candidate_reference_audio is None:
+            if self.require_biometric:
+                violated.append("MISSING_BIOMETRIC_REFERENCE")
+        else:
             cand_emb = extract_voiceprint(candidate_reference_audio, sr)
             sim = round(_cosine(record.voiceprint_embedding, cand_emb), 4)
             if sim < self.voiceprint_threshold:
                 violated.append("BIOMETRIC_VOICEPRINT_MISMATCH")
 
         allowed = len(violated) == 0
+        used_now = self._get_and_increment_usage(record.consent_id, increment=allowed)
         reason = (
             f"Authorized generation for '{record.speaker_name}' under scope '{request.purpose}'."
             if allowed
@@ -217,21 +269,20 @@ class ConsentGuard:
             reason=reason,
             violated_checks=violated,
             voiceprint_similarity=sim,
+            generations_used=used_now,
             revoked=revoked,
         )
 
     def run_lifecycle_demo(self) -> ConsentLifecycleDemoReport:
-        """Execute a complete 5-step consent verification & revocation demonstration."""
+        from scipy import signal
+
         from voiceforensics.audio_io import generate_natural_like_speech
 
         sr = 16000
         speaker_ref = generate_natural_like_speech(2.5, sr=sr, seed=10)
-        stranger_ref = generate_natural_like_speech(2.5, sr=sr, seed=99) * 0.5
-        # Shift stranger pitch via simple resample-ratio trick so voiceprint differs markedly
-        from scipy import signal
-
+        stranger_raw = generate_natural_like_speech(2.5, sr=sr, seed=99) * 0.5
         b, a = signal.butter(3, [550.0, 2900.0], btype="bandpass", fs=sr)
-        stranger_ref = signal.lfilter(b, a, stranger_ref).astype(np.float32)
+        stranger_ref = signal.lfilter(b, a, stranger_raw).astype(np.float32)
 
         rec = self.issue_consent(
             voice_id="voice-alice-01",
@@ -239,6 +290,7 @@ class ConsentGuard:
             reference_audio=speaker_ref,
             sr=sr,
             allowed_purposes=["personal_narration"],
+            commercial_allowed=False,
             max_duration_s=20.0,
         )
 
@@ -263,9 +315,12 @@ class ConsentGuard:
                 consent_id=rec.consent_id,
                 voice_id=rec.voice_id,
                 purpose="commercial_ad",
+                is_commercial=True,
                 requested_duration_s=8.0,
-                text_to_speak="Buy this crypto token today!",
+                text_to_speak="Buy this token today!",
             ),
+            candidate_reference_audio=speaker_ref,
+            sr=sr,
         )
         checks.append({"step": "2_cross_purpose_commercial_escalation", **c2.model_dump(mode="json")})
 
@@ -293,6 +348,8 @@ class ConsentGuard:
                 requested_duration_s=8.0,
                 text_to_speak="Attempt synthesis after revocation.",
             ),
+            candidate_reference_audio=speaker_ref,
+            sr=sr,
         )
         checks.append({"step": "4_post_revocation_request", **c4.model_dump(mode="json")})
 
@@ -303,6 +360,8 @@ class ConsentGuard:
         )
 
     def close(self) -> None:
+        with self._conn() as _:
+            pass
         if self._mem_conn is not None:
             self._mem_conn.close()
             self._mem_conn = None

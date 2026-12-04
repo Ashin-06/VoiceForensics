@@ -82,7 +82,7 @@ def _resynthesize_tts(
 class ProvenanceLaunderingLab:
     """Benchmarks acoustic watermark survival vs rhythm-lexical provenance against laundering attacks."""
 
-    def __init__(self, secret_key: str = "voiceforensics-wm-key") -> None:
+    def __init__(self, secret_key: str | None = None) -> None:
         self.wm = SpreadSpectrumWatermarker(secret_key=secret_key)
         self.rhythm = RhythmProvenanceEngine()
 
@@ -146,7 +146,9 @@ class ProvenanceLaunderingLab:
                     rhythm_similarity=float(comp["rhythm_similarity"]),
                     prosody_similarity=float(comp["prosody_similarity"]),
                     lexical_similarity=float(comp["lexical_similarity"]),
+                    content_similarity_score=float(comp["content_similarity_score"]),
                     combined_provenance_score=float(comp["combined_provenance_score"]),
+                    origin_laundering_evidence=str(comp["origin_laundering_evidence"]),
                     laundering_detected=bool(comp["laundering_detected"]),
                     asr_transcript=cand_text if "laundering" in atk_name else "",
                 )

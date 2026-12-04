@@ -1,22 +1,25 @@
-# VoiceForensics & ProvenanceLab (v2.0)
+# VoiceForensics & ProvenanceLab (v3.0)
 
 [![CI](https://github.com/Ashin-06/VoiceForensics/actions/workflows/ci.yml/badge.svg)](https://github.com/Ashin-06/VoiceForensics/actions/workflows/ci.yml)
 ![Python 3.11-3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-**Calibrated Deepfake & Fine-Grained Splice Forensics, Sync-Recovering Watermark Laundering Lab, Hardened SSML/Unicode TTS Sanitizer, Tri-State Silence-Exploit Guardrail, Session-Disjoint Traffic Side-Channel Lab, and Biometric-Bound ConsentGuard.**
+**Group-Disjoint Calibrated Deepfake & 0.25s Splice Forensics, Tamper-Evident Chain of Custody (`vse-1.0`), Key-Rotated Watermark Laundering Lab, Provider-Dialect TTS Security Gateway, Tri-State Silence Guard, Session-Disjoint Side-Channel Lab, and Transactional ConsentGuard.**
+
+> **Research Status Notice:** VoiceForensics is an advanced experimental forensic research toolkit — not a certified forensic product or production deepfake detector. See *Experimental Validation & Known Limitations* below for exact boundaries.
 
 ---
 
-## v2.0 Forensic & Security Upgrades
+## v3.0 Forensic & Security Upgrades
 
-- **Calibrated Classifier + Decoupled OOD + Fine Splice Localization (`VF-01`..`VF-05`)**: Uses `CalibratedClassifierCV` with held-out Brier score and Expected Calibration Error (`CalibrationMetrics`), standardized-space nearest-neighbor OOD decoupling (`uncertain_open_set`), and `0.25s`/`0.05s` fine-grained `SpliceBoundaryEstimate` localization. Acoustic jitter/shimmer/SNR metrics are explicitly labeled as proxy descriptors. Supports `fit_from_directories(human_dir, synthetic_dir)`.
-- **Cryptographic Keyed Watermark + Crop Sync Recovery (`VF-06`/`VF-07`)**: Ephemeral/env-provisioned secrets (`VOICEFORENSICS_WM_SECRET`), full 256-bit HMAC-SHA256 `SeedSequence`, frame-offset synchronization search across cropped audio, and Bonferroni-corrected statistical p-values.
-- **Sequence-Aware Laundering Evidence (`VF-16`)**: Separates `content_similarity_score` (SequenceMatcher + bigram Jaccard) from `origin_laundering_evidence` rather than conflating shared wording with common origin.
-- **Hardened `TTSOutputSanitizer` (`VF-11`/`VF-12`)**: Real `HTMLParser` + entity-unescape stripping across all non-allowlisted tags (including bare `<sub>`, `<audio>`, and `&lt;sub&gt;`), plus script-aware mixed-script homoglyph normalization that leaves pure Cyrillic/Greek/Indic text intact.
-- **Tri-State `SilenceHallucinationGuard` (`VF-14`)**: `allow` | `review_uncertain` (preserves quiet genuine speech) | `drop_phantom`, plus `POST /api/silence/analyze` running real `faster-whisper` on uploaded audio.
-- **Session-Disjoint Side-Channel Lab (`VF-15`)**: Evaluates encrypted VBR packet leakage vs `ConstantRatePadder` with `GroupKFold` across independent sessions.
-- **Biometric-Mandatory `ConsentGuard` (`VF-08`..`VF-10`)**: Ephemeral/env signing secret, mandatory candidate voiceprint verification (`MISSING_BIOMETRIC_REFERENCE` fail-closed), DuckDB `max_generations` quota enforcement, and production lifecycle routes (`/api/consent/issue`, `/api/consent/authorize`, `/api/consent/revoke`).
+- **Zero-Leakage Group-Disjoint Calibration & `0.25s` Short-Window Splice Model (`VF-17`/`VF-18`/`VF-19`/`VF-26`)**:
+  - Splits base recording identities *before* augmentation into strictly disjoint Train, Calibration (Platt sigmoid), and Test partitions (`split_strategy="group_disjoint_train_cal_test"`).
+  - Trains and calibrates a dedicated `0.25s` short-window classifier for fine-grained `SpliceBoundaryEstimate` refinement plus a calibrated logistic boundary-confidence mapper.
+  - Includes `evaluate_unknown_generator()` to test generalization against an unseen neural-vocoder generator held out from training/calibration.
+- **Tamper-Evident Voice Evidence Chain of Custody (`VF-35`, `VoiceEvidencePackager`)**: Packages every `ForensicEvidenceReport` with `vse-1.0` SHA-256 recording hash, tool versions, transformations detected, calibration uncertainty note, UTC timestamp, and HMAC-SHA256 signature.
+- **Watermark KeyRing & Rotation (`VF-21`)**: `WatermarkKeyRing` supports versioned key IDs (`dsss-v2`), key rotation, crop-sync offset search, and multi-key Bonferroni-corrected detection.
+- **Transactional Quotas & Distributed Revocation Sync (`VF-22`/`VF-23`/`VF-31`/`VF-32`)**: `ConsentGuard` executes atomic DuckDB `BEGIN TRANSACTION` quota slot reservations under `threading.Lock()` plus signed revocation listeners (`register_revocation_listener`) and CRL export/sync (`/api/consent/revocations`).
+- **Provider-Dialect SSML Sanitizer & `TTSSecurityGateway` (`VF-24`)**: Supports `azure_ssml`, `polly_ssml`, `google_ssml`, `elevenlabs`, fails closed on malformed XML/unbalanced tags (`parser_failed_closed=True`), and wraps pre-synthesis checks in `TTSSecurityGateway`.
 
 ---
 
@@ -24,7 +27,8 @@
 
 - **What uses real models/data**: Neural watermarking & laundering trials use real `edge-tts` (`en-IN-NeerjaNeural` → `faster-whisper-tiny` → `en-US-GuyNeural`) and real PyAV MP3/G.711 transformations; `POST /api/silence/analyze` runs real `faster-whisper`.
 - **What is synthetic/simulated**:
-  - The default `VoiceForensicAnalyzer` priors (`evaluation_domain="synthetic_acoustic_priors"`) are calibrated on locally synthesized formant/vocoder audio, **not** ASVspoof or commercial deepfake corpora — use `fit_from_directories(...)` on real human/TTS datasets before production deployment.
+  - Default `VoiceForensicAnalyzer` priors (`evaluation_domain="synthetic_acoustic_priors"`) are calibrated on group-disjoint locally synthesized formant/vocoder audio, **not** ASVspoof or commercial deepfake corpora — use `fit_from_directories(...)` on real human/TTS datasets before deployment.
+  - `evaluate_unknown_generator()` tests an unseen local vocoder archetype rather than external commercial TTS systems.
   - `TrafficSideChannelLab` evaluates synthetic VBR packet archetypes (`simulation_mode="synthetic_vbr_archetypes_session_disjoint_cv"`), not live WebRTC packet captures.
 
 ---

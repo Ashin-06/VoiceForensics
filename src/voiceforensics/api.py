@@ -33,6 +33,7 @@ MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB
 
 class SanitizeReq(BaseModel):
     text: str
+    provider_dialect: str = "generic"
 
 
 class AuditDictReq(BaseModel):
@@ -51,7 +52,7 @@ class RevokeReq(BaseModel):
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="VoiceForensics & ProvenanceLab API", version="2.0.0")
+    app = FastAPI(title="VoiceForensics & ProvenanceLab API", version="3.0.0")
     analyzer = VoiceForensicAnalyzer()
     launder_lab = ProvenanceLaunderingLab()
     sanitizer = TTSOutputSanitizer()
@@ -71,7 +72,7 @@ def create_app() -> FastAPI:
 
     @app.get("/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "service": "voiceforensics", "version": "2.0.0"}
+        return {"status": "ok", "service": "voiceforensics", "version": "3.0.0"}
 
     # --- PRODUCTION ENDPOINTS (Real Audio Inputs & Mandatory Biometrics) ---
 
@@ -88,7 +89,7 @@ def create_app() -> FastAPI:
 
     @app.post("/api/tts/sanitize")
     def tts_sanitize(req: SanitizeReq) -> dict[str, object]:
-        return sanitizer.sanitize_text(req.text).model_dump(mode="json")
+        return sanitizer.sanitize_text(req.text, provider_dialect=req.provider_dialect).model_dump(mode="json")
 
     @app.post("/api/tts/audit-dict")
     def tts_audit_dict(req: AuditDictReq) -> dict[str, object]:
@@ -129,11 +130,19 @@ def create_app() -> FastAPI:
         return consent_guard.authorize_generation(rec, req, candidate_reference_audio=cand_audio, sr=sr).model_dump(mode="json")
 
     @app.post("/api/consent/revoke")
-    def consent_revoke(req: RevokeReq) -> dict[str, str]:
-        consent_guard.revoke_consent(req.consent_id, req.reason)
-        return {"status": "revoked", "consent_id": req.consent_id}
+    def consent_revoke(req: RevokeReq) -> dict[str, object]:
+        evt = consent_guard.revoke_consent(req.consent_id, req.reason)
+        return {"status": "revoked", **evt}
+
+    @app.get("/api/consent/revocations")
+    def consent_revocations() -> list[dict[str, str]]:
+        return consent_guard.export_revocation_list()
 
     # --- SIMULATION / DEMO ENDPOINTS (Clearly Separated under /api/sim/*) ---
+
+    @app.post("/api/sim/forensics/unknown-generator")
+    def sim_unknown_generator() -> dict[str, object]:
+        return analyzer.evaluate_unknown_generator().model_dump(mode="json")
 
     @app.post("/api/sim/forensics/demo")
     def sim_forensics_demo(mode: str = "spliced_hybrid") -> dict[str, object]:

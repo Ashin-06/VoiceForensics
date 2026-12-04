@@ -1,4 +1,4 @@
-"""Keyed Spread-Spectrum Mid-Band Audio Watermarker (256-bit HMAC key + sync offset search)."""
+"""Keyed Spread-Spectrum Mid-Band Audio Watermarker with KeyRing Rotation & Sync Offset Recovery."""
 
 from __future__ import annotations
 
@@ -14,33 +14,75 @@ from scipy.stats import binomtest, norm
 from voiceforensics.models import WatermarkDetectResult, WatermarkEmbedResult
 
 
-class SpreadSpectrumWatermarker:
-    """Direct-Sequence Spread Spectrum (DSSS) STFT watermark operating in 1200-3400 Hz."""
+class WatermarkKeyRing:
+    """Manages versioned watermark key IDs and key rotation across services (VF-21)."""
 
-    def __init__(self, secret_key: str | None = None, n_bits: int = 32) -> None:
+    def __init__(self, initial_keys: dict[str, str] | None = None, active_key_id: str | None = None) -> None:
+        self._keys: dict[str, bytes] = {}
+        if initial_keys:
+            for kid, sec in initial_keys.items():
+                self.register_key(kid, sec)
+            self.active_key_id = active_key_id or next(iter(initial_keys))
+        else:
+            default_id = active_key_id or "k1"
+            self.register_key(default_id, secrets.token_hex(32))
+            self.active_key_id = default_id
+
+    def register_key(self, key_id: str, secret: str) -> None:
+        self._keys[key_id] = secret.encode("utf-8")
+
+    def rotate_key(self, new_key_id: str, new_secret: str | None = None) -> str:
+        sec = new_secret or secrets.token_hex(32)
+        self.register_key(new_key_id, sec)
+        self.active_key_id = new_key_id
+        return new_key_id
+
+    def get_secret(self, key_id: str | None = None) -> tuple[str, bytes]:
+        kid = key_id or self.active_key_id
+        if kid not in self._keys:
+            raise KeyError(f"Unknown watermark key_id: {kid}")
+        return kid, self._keys[kid]
+
+    def list_key_ids(self) -> list[str]:
+        return list(self._keys.keys())
+
+
+class SpreadSpectrumWatermarker:
+    """Direct-Sequence Spread Spectrum (DSSS) dsss-v2 STFT watermark in 1200-3400 Hz."""
+
+    def __init__(
+        self,
+        secret_key: str | None = None,
+        n_bits: int = 32,
+        key_ring: WatermarkKeyRing | None = None,
+        key_id: str = "k1",
+    ) -> None:
         env_key = os.environ.get("VOICEFORENSICS_WM_SECRET")
-        if secret_key is not None:
-            resolved = secret_key
+        if key_ring is not None:
+            self.key_ring = key_ring
+            self.key_source = "key_ring"
+        elif secret_key is not None:
+            self.key_ring = WatermarkKeyRing({key_id: secret_key}, active_key_id=key_id)
             self.key_source = "explicit"
         elif env_key:
-            resolved = env_key
+            self.key_ring = WatermarkKeyRing({key_id: env_key}, active_key_id=key_id)
             self.key_source = "env"
         else:
-            resolved = secrets.token_hex(32)
+            self.key_ring = WatermarkKeyRing({key_id: secrets.token_hex(32)}, active_key_id=key_id)
             self.key_source = "ephemeral_random"
-        self._secret_bytes = resolved.encode("utf-8")
         self.n_bits = n_bits
         self.n_fft = 1024
         self.hop = 256
         self.f_low = 1200.0
         self.f_high = 3400.0
 
-    def _pn_chips(self, sr: int, n_bins: int, content_id: str = "default") -> np.ndarray:
-        # Full 256-bit HMAC-SHA256 seed bound to content_id (VF-06)
-        digest = hmac.new(self._secret_bytes, content_id.encode("utf-8"), hashlib.sha256).digest()
+    def _pn_chips(self, sr: int, n_bins: int, content_id: str = "default", key_id: str | None = None) -> tuple[str, np.ndarray]:
+        resolved_kid, sec_bytes = self.key_ring.get_secret(key_id)
+        msg = f"dsss-v2|{resolved_kid}|{content_id}".encode("utf-8")
+        digest = hmac.new(sec_bytes, msg, hashlib.sha256).digest()
         seed_seq = np.random.SeedSequence(list(np.frombuffer(digest, dtype=np.uint32)))
         rng = np.random.default_rng(seed_seq)
-        return rng.choice([-1.0, 1.0], size=(self.n_bits, n_bins)).astype(np.float64)
+        return resolved_kid, rng.choice([-1.0, 1.0], size=(self.n_bits, n_bins)).astype(np.float64)
 
     def _band_indices(self, sr: int) -> np.ndarray:
         freqs = np.fft.rfftfreq(self.n_fft, d=1.0 / sr)
@@ -53,6 +95,7 @@ class SpreadSpectrumWatermarker:
         payload_bits: str = "10110011101001011100101001101001",
         content_id: str = "default",
         alpha: float = 0.085,
+        key_id: str | None = None,
     ) -> tuple[np.ndarray, WatermarkEmbedResult]:
         if len(payload_bits) != self.n_bits or any(c not in "01" for c in payload_bits):
             raise ValueError(f"payload_bits must be a {self.n_bits}-bit binary string")
@@ -60,7 +103,7 @@ class SpreadSpectrumWatermarker:
         y = audio.astype(np.float64, copy=True)
         _, _, Z = signal.stft(y, fs=sr, nperseg=self.n_fft, noverlap=self.n_fft - self.hop)
         band = self._band_indices(sr)
-        chips = self._pn_chips(sr, len(band), content_id=content_id)
+        resolved_kid, chips = self._pn_chips(sr, len(band), content_id=content_id, key_id=key_id)
         bits_pm = np.array([1.0 if b == "1" else -1.0 for b in payload_bits], dtype=np.float64)
 
         mag = np.abs(Z)
@@ -87,6 +130,8 @@ class SpreadSpectrumWatermarker:
             10.0 * np.log10((np.mean(y**2) + 1e-12) / (np.mean(err**2) + 1e-12))
         )
         res = WatermarkEmbedResult(
+            format_version="dsss-v2",
+            key_id=resolved_kid,
             payload_bits=payload_bits,
             content_id=content_id,
             snr_db=round(snr_db, 2),
@@ -118,10 +163,13 @@ class SpreadSpectrumWatermarker:
         sr: int = 16000,
         expected_bits: str | None = None,
         content_id: str = "default",
+        key_id: str | None = None,
     ) -> WatermarkDetectResult:
         y = audio.astype(np.float64, copy=False)
         if len(y) < self.n_fft:
             return WatermarkDetectResult(
+                format_version="dsss-v2",
+                matched_key_id=None,
                 watermark_detected=False,
                 extracted_bits="0" * self.n_bits,
                 correlation_score=0.0,
@@ -131,38 +179,44 @@ class SpreadSpectrumWatermarker:
 
         _, _, Z = signal.stft(y, fs=sr, nperseg=self.n_fft, noverlap=self.n_fft - self.hop)
         band = self._band_indices(sr)
-        chips = self._pn_chips(sr, len(band), content_id=content_id)
         mag = np.abs(Z)
 
-        # Frame-offset synchronization recovery (VF-07) across cropped/offset audio
+        candidate_kids = [key_id] if key_id is not None else self.key_ring.list_key_ids()
+        n_tests = self.n_bits * max(len(candidate_kids), 1)
+
+        best_kid = candidate_kids[0]
         best_offset = 0
         best_scores = np.zeros(self.n_bits, dtype=np.float64)
         best_corr = -1.0
-        for offset in range(self.n_bits):
-            scores, corr = self._decode_at_offset(mag, band, chips, offset)
-            if corr > best_corr:
-                best_corr = corr
-                best_scores = scores
-                best_offset = offset
+
+        for kid in candidate_kids:
+            resolved_kid, chips = self._pn_chips(sr, len(band), content_id=content_id, key_id=kid)
+            for offset in range(self.n_bits):
+                scores, corr = self._decode_at_offset(mag, band, chips, offset)
+                if corr > best_corr:
+                    best_corr = corr
+                    best_scores = scores
+                    best_offset = offset
+                    best_kid = resolved_kid
 
         extracted = "".join("1" if s >= 0 else "0" for s in best_scores)
 
         if expected_bits is not None and len(expected_bits) == self.n_bits:
             matches = sum(1 for a, b in zip(extracted, expected_bits) if a == b)
             ber = 1.0 - matches / self.n_bits
-            # Multiple-testing Bonferroni correction across n_bits candidate offsets
             raw_p = float(binomtest(matches, self.n_bits, p=0.5, alternative="greater").pvalue)
-            pval = min(1.0, raw_p * self.n_bits)
+            pval = min(1.0, raw_p * n_tests)
             detected = (ber <= 0.25) and (pval < 0.01)
         else:
-            # Blind statistical significance via standardized correlation z-score (no hardcoded 0.001!)
             std_null = float(np.std(best_scores)) + 1e-6
-            z_stat = (best_corr / (std_null / np.sqrt(self.n_bits)))
-            pval = min(1.0, float(norm.sf(max(z_stat, 0.0))) * self.n_bits)
+            z_stat = best_corr / (std_null / np.sqrt(self.n_bits))
+            pval = min(1.0, float(norm.sf(max(z_stat, 0.0))) * n_tests)
             ber = 0.0 if (best_corr > 0.06 and pval < 0.01) else 0.5
             detected = (best_corr > 0.06) and (pval < 0.01)
 
         return WatermarkDetectResult(
+            format_version="dsss-v2",
+            matched_key_id=best_kid if detected else None,
             watermark_detected=detected,
             extracted_bits=extracted,
             correlation_score=round(best_corr, 4),

@@ -1,4 +1,4 @@
-"""ConsentGuard: Cryptographic Runtime Consent Verification, Biometric Binding & Revocation Engine."""
+"""ConsentGuard: Transactional Atomic Quotas, Biometric Binding & Distributed Revocation Propagation."""
 
 from __future__ import annotations
 
@@ -7,13 +7,13 @@ import hmac
 import json
 import os
 import secrets
+import threading
 import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from html import unescape as _unused  # noqa: F401
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 import duckdb
 import librosa
@@ -52,7 +52,7 @@ def _cosine(a: list[float], b: list[float]) -> float:
 
 
 class ConsentGuard:
-    """Enforces signed, scoped, revocable, biometric-bound consent on every TTS clone request (VF-08..10)."""
+    """Enforces signed, scoped, atomic-quota, revocable consent with distributed sync (VF-22/23/31/32)."""
 
     def __init__(
         self,
@@ -63,6 +63,9 @@ class ConsentGuard:
     ) -> None:
         self.db_path = str(db_path)
         self._is_memory = self.db_path == ":memory:"
+        self._lock = threading.Lock()
+        self._revocation_listeners: list[Callable[[dict[str, str]], None]] = []
+
         env_sec = os.environ.get("VOICEFORENSICS_CONSENT_SECRET")
         if signing_secret is not None:
             resolved = signing_secret
@@ -93,7 +96,7 @@ class ConsentGuard:
                 con.close()
 
     def _init_schema(self) -> None:
-        with self._conn() as con:
+        with self._lock, self._conn() as con:
             con.execute(
                 """
                 CREATE TABLE IF NOT EXISTS consent_revocations (
@@ -134,6 +137,15 @@ class ConsentGuard:
         ).encode("utf-8")
         return hmac.new(self._secret, payload, hashlib.sha256).hexdigest()
 
+    def _sign_revocation(self, consent_id: str, revoked_at: str, reason: str) -> str:
+        msg = f"{consent_id}|{revoked_at}|{reason}".encode("utf-8")
+        return hmac.new(self._secret, msg, hashlib.sha256).hexdigest()
+
+    def register_revocation_listener(self, callback: Callable[[dict[str, str]], None]) -> None:
+        """Subscribe downstream providers/workers to instant revocation events (VF-23/VF-32)."""
+        with self._lock:
+            self._revocation_listeners.append(callback)
+
     def issue_consent(
         self,
         voice_id: str,
@@ -169,36 +181,99 @@ class ConsentGuard:
             signature=sig,
         )
 
-    def revoke_consent(self, consent_id: str, reason: str = "speaker_withdrew_consent") -> None:
+    def revoke_consent(self, consent_id: str, reason: str = "speaker_withdrew_consent") -> dict[str, str]:
         ts = datetime.now(timezone.utc).isoformat()
-        with self._conn() as con:
-            con.execute(
-                "INSERT OR REPLACE INTO consent_revocations VALUES (?, ?, ?)",
-                [consent_id, ts, reason],
-            )
+        with self._lock:
+            with self._conn() as con:
+                con.execute(
+                    "INSERT OR REPLACE INTO consent_revocations VALUES (?, ?, ?)",
+                    [consent_id, ts, reason],
+                )
+            event = {
+                "consent_id": consent_id,
+                "revoked_at": ts,
+                "reason": reason,
+                "signature": self._sign_revocation(consent_id, ts, reason),
+            }
+            listeners = list(self._revocation_listeners)
+        for cb in listeners:
+            cb(dict(event))
+        return event
 
     def is_revoked(self, consent_id: str) -> bool:
-        with self._conn() as con:
+        with self._lock, self._conn() as con:
             row = con.execute(
                 "SELECT 1 FROM consent_revocations WHERE consent_id = ?",
                 [consent_id],
             ).fetchone()
         return row is not None
 
-    def _get_and_increment_usage(self, consent_id: str, increment: bool) -> int:
-        with self._conn() as con:
+    def export_revocation_list(self) -> list[dict[str, str]]:
+        """Export signed Certificate-Revocation-List-style revocation entries for distributed sync."""
+        with self._lock, self._conn() as con:
+            rows = con.execute(
+                "SELECT consent_id, revoked_at, reason FROM consent_revocations ORDER BY revoked_at DESC"
+            ).fetchall()
+        return [
+            {
+                "consent_id": str(cid),
+                "revoked_at": str(ts),
+                "reason": str(rsn),
+                "signature": self._sign_revocation(str(cid), str(ts), str(rsn)),
+            }
+            for cid, ts, rsn in rows
+        ]
+
+    def sync_revocation_list(self, entries: list[dict[str, str]], verify_signatures: bool = True) -> int:
+        """Apply CRL revocation entries propagated from another ConsentGuard node."""
+        applied = 0
+        with self._lock, self._conn() as con:
+            for item in entries:
+                cid = item["consent_id"]
+                ts = item["revoked_at"]
+                rsn = item["reason"]
+                if verify_signatures:
+                    expected = self._sign_revocation(cid, ts, rsn)
+                    if not hmac.compare_digest(expected, item.get("signature", "")):
+                        continue
+                con.execute("INSERT OR REPLACE INTO consent_revocations VALUES (?, ?, ?)", [cid, ts, rsn])
+                applied += 1
+        return applied
+
+    def _get_usage(self, consent_id: str) -> int:
+        with self._lock, self._conn() as con:
             row = con.execute(
                 "SELECT generations_used FROM consent_usage WHERE consent_id = ?",
                 [consent_id],
             ).fetchone()
-            used = int(row[0]) if row else 0
-            if increment:
-                used += 1
+            return int(row[0]) if row else 0
+
+    def _reserve_generation_slot(self, consent_id: str, max_generations: int) -> tuple[bool, int]:
+        """Atomically check & reserve a single generation quota slot inside DuckDB transaction (VF-22/31)."""
+        with self._lock, self._conn() as con:
+            con.execute("BEGIN TRANSACTION")
+            try:
+                row = con.execute(
+                    "SELECT generations_used FROM consent_usage WHERE consent_id = ?",
+                    [consent_id],
+                ).fetchone()
+                used = int(row[0]) if row else 0
+                if used >= max_generations:
+                    con.execute("ROLLBACK")
+                    return False, used
+                new_used = used + 1
                 con.execute(
                     "INSERT OR REPLACE INTO consent_usage VALUES (?, ?)",
-                    [consent_id, used],
+                    [consent_id, new_used],
                 )
-        return used
+                con.execute("COMMIT")
+                return True, new_used
+            except Exception:
+                try:
+                    con.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
 
     def authorize_generation(
         self,
@@ -242,11 +317,6 @@ class ConsentGuard:
         if request.requested_duration_s > record.scope.max_duration_s:
             violated.append("DURATION_EXCEEDS_CONSENT_LIMIT")
 
-        used_before = self._get_and_increment_usage(record.consent_id, increment=False)
-        if used_before >= record.scope.max_generations:
-            violated.append("MAX_GENERATIONS_EXCEEDED")
-
-        # VF-09: Mandatory biometric voiceprint verification when require_biometric=True
         sim: float | None = None
         if candidate_reference_audio is None:
             if self.require_biometric:
@@ -257,20 +327,37 @@ class ConsentGuard:
             if sim < self.voiceprint_threshold:
                 violated.append("BIOMETRIC_VOICEPRINT_MISMATCH")
 
-        allowed = len(violated) == 0
-        used_now = self._get_and_increment_usage(record.consent_id, increment=allowed)
-        reason = (
-            f"Authorized generation for '{record.speaker_name}' under scope '{request.purpose}'."
-            if allowed
-            else f"Blocked generation: {', '.join(violated)}"
-        )
+        if violated:
+            used_now = self._get_usage(record.consent_id)
+            return ConsentDecision(
+                allowed=False,
+                reason=f"Blocked generation: {', '.join(violated)}",
+                violated_checks=violated,
+                voiceprint_similarity=sim,
+                generations_used=used_now,
+                revoked=revoked,
+            )
+
+        # Atomic check-and-reserve quota slot only after all verification checks pass
+        slot_ok, used_now = self._reserve_generation_slot(record.consent_id, record.scope.max_generations)
+        if not slot_ok:
+            violated.append("MAX_GENERATIONS_EXCEEDED")
+            return ConsentDecision(
+                allowed=False,
+                reason="Blocked generation: MAX_GENERATIONS_EXCEEDED",
+                violated_checks=violated,
+                voiceprint_similarity=sim,
+                generations_used=used_now,
+                revoked=revoked,
+            )
+
         return ConsentDecision(
-            allowed=allowed,
-            reason=reason,
-            violated_checks=violated,
+            allowed=True,
+            reason=f"Authorized generation for '{record.speaker_name}' under scope '{request.purpose}'.",
+            violated_checks=[],
             voiceprint_similarity=sim,
             generations_used=used_now,
-            revoked=revoked,
+            revoked=False,
         )
 
     def run_lifecycle_demo(self) -> ConsentLifecycleDemoReport:
@@ -360,8 +447,7 @@ class ConsentGuard:
         )
 
     def close(self) -> None:
-        with self._conn() as _:
-            pass
-        if self._mem_conn is not None:
-            self._mem_conn.close()
-            self._mem_conn = None
+        with self._lock:
+            if self._mem_conn is not None:
+                self._mem_conn.close()
+                self._mem_conn = None

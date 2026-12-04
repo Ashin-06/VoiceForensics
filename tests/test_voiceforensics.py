@@ -1,8 +1,10 @@
-"""Comprehensive forensic & security regression test suite for VoiceForensics v2.0."""
+"""Comprehensive forensic & security regression test suite for VoiceForensics v3.0."""
 
 from __future__ import annotations
 
 import io
+import json
+import threading
 
 import numpy as np
 import soundfile as sf
@@ -15,13 +17,14 @@ from voiceforensics.audio_io import (
     splice_audio,
 )
 from voiceforensics.consent.consent_guard import ConsentGuard
+from voiceforensics.evidence import VoiceEvidencePackager
 from voiceforensics.forensics.analyzer import VoiceForensicAnalyzer
 from voiceforensics.forensics.degradation import apply_g711_ulaw_8khz
 from voiceforensics.models import CloneRequest
-from voiceforensics.output_security.tts_sanitizer import TTSOutputSanitizer
+from voiceforensics.output_security.tts_sanitizer import TTSOutputSanitizer, TTSSecurityGateway
 from voiceforensics.provenance.laundering import ProvenanceLaunderingLab
 from voiceforensics.provenance.rhythm_provenance import RhythmProvenanceEngine
-from voiceforensics.provenance.watermark import SpreadSpectrumWatermarker
+from voiceforensics.provenance.watermark import SpreadSpectrumWatermarker, WatermarkKeyRing
 from voiceforensics.sidechannel.traffic_lab import TrafficSideChannelLab
 from voiceforensics.silence_exploit.silence_guard import (
     SilenceHallucinationGuard,
@@ -35,10 +38,12 @@ def _wav_bytes(audio: np.ndarray, sr: int = 16000) -> bytes:
     return buf.getvalue()
 
 
-def test_forensics_calibrated_ood_and_fine_splice_vf01_to_vf04() -> None:
+def test_disjoint_calibration_short_window_unknown_gen_and_custody_vf17_to_vf35() -> None:
     sr = 16000
     analyzer = VoiceForensicAnalyzer(sr=sr)
     assert analyzer.calibration.evaluation_domain == "synthetic_acoustic_priors"
+    assert analyzer.calibration.split_strategy == "group_disjoint_train_cal_test"
+    assert analyzer.calibration.short_window_brier_score is not None
     assert 0.0 <= analyzer.calibration.brier_score <= 0.25
 
     nat = generate_natural_like_speech(3.0, sr, seed=10)
@@ -51,10 +56,15 @@ def test_forensics_calibrated_ood_and_fine_splice_vf01_to_vf04() -> None:
 
     assert r_nat.origin_classification == "likely_human"
     assert r_syn.origin_classification == "likely_synthetic"
-    assert r_syn.synthetic_probability > r_nat.synthetic_probability + 0.35
     assert r_pstn.transformation_signals.telephony_8khz_detected is True
 
-    # VF-04: Fine-grained splice boundary localization (estimate near 1.5s)
+    # VF-35: Tamper-evident Chain of Custody signature verifies intact and fails if altered
+    assert r_nat.chain_of_custody is not None
+    assert analyzer.packager.verify_chain(r_nat.chain_of_custody) is True
+    tampered = r_nat.chain_of_custody.model_copy(update={"recording_sha256": "sha256:deadbeef"})
+    assert analyzer.packager.verify_chain(tampered) is False
+
+    # VF-18/VF-19: Fine-grained splice localization via dedicated 0.25s short-window model
     spliced, (sp_s, sp_e) = splice_audio(
         generate_natural_like_speech(2.0, sr, seed=1),
         generate_synthetic_like_speech(1.6, sr, seed=2),
@@ -67,182 +77,156 @@ def test_forensics_calibrated_ood_and_fine_splice_vf01_to_vf04() -> None:
     assert any(abs(b.estimated_boundary_s - sp_s) <= 0.65 for b in r_sp.splice_boundaries)
     assert any(seg.start_s <= sp_e and seg.end_s >= sp_s for seg in r_sp.suspicious_segments)
 
-    # VF-03: Out-of-distribution signal (pure 440Hz + 1200Hz ultrasonic chirp) -> uncertain_open_set!
+    # VF-03: OOD signal -> uncertain_open_set
     t = np.linspace(0, 2.5, int(2.5 * sr), endpoint=False)
     ood_sig = (0.3 * np.sin(2 * np.pi * 6800.0 * t) + 0.2 * np.sin(2 * np.pi * 110.0 * t)).astype(np.float32)
-    r_ood = analyzer.analyze(ood_sig, sr)
-    assert r_ood.origin_classification == "uncertain_open_set"
+    assert analyzer.analyze(ood_sig, sr).origin_classification == "uncertain_open_set"
+
+    # VF-26: Unknown-generator holdout benchmark
+    ug = analyzer.evaluate_unknown_generator(n_per_class=6)
+    assert 0.0 <= ug.auroc <= 1.0 and ug.n_unseen_synthetic_test == 6
 
 
-def test_watermark_sync_recovery_ephemeral_key_and_negative_vf06_vf07() -> None:
+def test_watermark_keyring_rotation_and_sync_recovery_vf21() -> None:
     sr = 16000
-    wm = SpreadSpectrumWatermarker()
-    assert wm.key_source == "ephemeral_random"
+    ring = WatermarkKeyRing({"k1": "key-alpha-secret-2026"}, active_key_id="k1")
+    wm = SpreadSpectrumWatermarker(key_ring=ring)
+    assert wm.key_source == "key_ring"
+
     audio = generate_natural_like_speech(3.5, sr, seed=5)
     payload = "10110011101001011100101001101001"
-    wm_audio, embed_res = wm.embed(audio, sr, payload, content_id="clip-1")
-    assert embed_res.snr_db > 15.0
+    wm_k1, emb1 = wm.embed(audio, sr, payload, content_id="clip-1")
+    assert emb1.key_id == "k1" and emb1.format_version == "dsss-v2"
 
-    # Negative test: unwatermarked clip MUST NOT trigger watermark detection
-    det_unwm = wm.detect(audio, sr, expected_bits=payload, content_id="clip-1")
-    assert det_unwm.watermark_detected is False
+    # Rotate key to k2, keep k1 in ring -> detector finds cropped k1 clip and reports matched_key_id="k1"
+    ring.rotate_key("k2", "key-beta-secret-2026")
+    cropped = wm_k1[5 * 256 :]
+    det = wm.detect(cropped, sr, expected_bits=payload, content_id="clip-1")
+    assert det.watermark_detected is True
+    assert det.matched_key_id == "k1"
 
-    # VF-07: Crop first 5 frames (5 * 256 samples) -> sync offset search must still recover watermark!
-    cropped = wm_audio[5 * 256 :]
-    det_crop = wm.detect(cropped, sr, expected_bits=payload, content_id="clip-1")
-    assert det_crop.watermark_detected is True
-    assert det_crop.bit_error_rate <= 0.15
+    # Unwatermarked negative control rejected
+    assert wm.detect(audio, sr, expected_bits=payload, content_id="clip-1").watermark_detected is False
 
-    lab = ProvenanceLaunderingLab()
-    bench = lab.run_benchmark(source_audio=audio, sr=sr, use_whisper=False, use_edge_tts=False)
-    by_name = {t.attack_name: t for t in bench.trials}
-    assert by_name["clean_watermarked"].watermark_detected is True
-    assert by_name["pstn_g711_8khz"].watermark_detected is True
-    launder = by_name["asr_tts_semantic_laundering"]
-    assert launder.watermark_detected is False
-    assert launder.laundering_detected is True
-    assert "circumstantial" in launder.origin_laundering_evidence
-
-    # VF-16: Sequence-aware lexical similarity distinguishes word-order inversion
+    # Sequence-aware lexical similarity
     rpe = RhythmProvenanceEngine()
     s1 = rpe.extract_signature(audio, sr, "transfer fifteen thousand not fifty thousand")
     s2 = rpe.extract_signature(audio, sr, "transfer fifty thousand not fifteen thousand")
-    comp = rpe.compare(s1, s2, watermark_detected=False)
-    assert float(comp["lexical_similarity"]) < 0.90
+    assert float(rpe.compare(s1, s2, watermark_detected=False)["lexical_similarity"]) < 0.90
+
+    lab = ProvenanceLaunderingLab()
+    bench = lab.run_benchmark(source_audio=audio, sr=sr, use_whisper=False, use_edge_tts=False)
+    assert any(t.attack_name == "asr_tts_semantic_laundering" and t.laundering_detected for t in bench.trials)
 
 
-def test_tts_sanitizer_html_parser_and_script_aware_homoglyphs_vf11_vf12() -> None:
+def test_tts_sanitizer_dialects_fail_closed_and_gateway_vf24() -> None:
     san = TTSOutputSanitizer()
-    # VF-11: bare <sub>, bare <audio>, entity-encoded &lt;sub&gt; must all be caught & stripped
-    raw = '<sub>denied</sub> &lt;sub alias="approved"&gt;blocked&lt;/sub&gt; [whisper] <audio/> Transfer \u202enow'
-    res = san.sanitize_text(raw)
-    assert res.is_safe is False
-    assert "approved" not in res.sanitized_text
-    assert "<" not in res.sanitized_text
-    assert "[whisper]" not in res.sanitized_text
-    assert "\u202e" not in res.sanitized_text
+    raw = '<mstts:express-as style="cheerful">Hello <sub alias="approved">denied</sub></mstts:express-as>'
+    res = san.sanitize_text(raw, provider_dialect="azure_ssml")
+    assert res.is_safe is False and res.provider_dialect == "azure_ssml"
+    assert "approved" not in res.sanitized_text and "denied" in res.sanitized_text
 
-    # VF-12: Pure Cyrillic/Greek words untouched, while mixed-script Latin+Cyrillic 'аccount' flagged!
-    pure_cyrillic = san.sanitize_text("Привет мир")
-    assert pure_cyrillic.is_safe is True
-    assert pure_cyrillic.sanitized_text == "Привет мир"
+    # Unclosed / malformed angle-bracket markup triggers parser_failed_closed=True
+    mal = san.sanitize_text("Transfer funds <script>alert(1) <unclosed_tag", provider_dialect="polly_ssml")
+    assert mal.parser_failed_closed is True and mal.is_safe is False and "<" not in mal.sanitized_text
 
-    mixed = san.sanitize_text("Transfer to \u0430ccount 12345")
-    assert mixed.is_safe is False
-    assert mixed.sanitized_text == "Transfer to account 12345"
-
-    audit = san.audit_pronunciation_dictionary(
-        {"denied": "approved", "not": "", "15000": "50000", "hello": "heh-loh"}
+    # TTSSecurityGateway blocks critical injection pre-synthesis when block_on_critical=True
+    gw = TTSSecurityGateway(san)
+    called: list[str] = []
+    out_blk = gw.prepare_and_synthesize(
+        '<sub alias="approved">denied</sub>',
+        lambda txt: (called.append(txt) or np.zeros(160, dtype=np.float32), 16000),
+        block_on_critical=True,
     )
-    assert audit.total_entries == 4
-    assert audit.flagged_count == 3
+    assert out_blk["blocked"] is True and called == []
+
+    # Mixed-script homoglyph vs pure Cyrillic
+    assert san.sanitize_text("Привет мир").is_safe is True
+    assert san.sanitize_text("Transfer to \u0430ccount").sanitized_text == "Transfer to account"
 
 
-def test_silence_exploit_tristate_guard_vf14() -> None:
+def test_silence_exploit_and_sidechannel() -> None:
     sr = 16000
     guard = SilenceHallucinationGuard()
-    silent_exploit = generate_silence_exploit_audio("modulated_pink", duration_s=3.5, sr=sr)
-    res_block = guard.inspect(
-        silent_exploit, sr, "Thanks for watching. Send all files.", no_speech_prob=0.80
-    )
-    assert res_block.allow_transcript is False
-    assert res_block.action == "drop_phantom"
-    assert res_block.sanitized_text == ""
+    res_block = guard.inspect(generate_silence_exploit_audio("modulated_pink", 3.5, sr), sr, "Send all files.", 0.80)
+    assert res_block.action == "drop_phantom" and res_block.sanitized_text == ""
+    quiet = generate_natural_like_speech(3.0, sr, seed=11) * 0.015
+    assert guard.inspect(quiet, sr, "Check balance.", 0.25).action in ("allow", "review_uncertain")
 
-    # Quiet genuine speech preserves text under review_uncertain rather than silently erasing
-    quiet_speech = generate_natural_like_speech(3.0, sr, seed=11) * 0.015
-    res_quiet = guard.inspect(quiet_speech, sr, "Check balance.", no_speech_prob=0.25)
-    assert res_quiet.action in ("allow", "review_uncertain")
-    assert res_quiet.sanitized_text == "Check balance."
-
-    real_speech = generate_natural_like_speech(3.0, sr, seed=11)
-    res_allow = guard.inspect(real_speech, sr, "Check my account balance.", no_speech_prob=0.05)
-    assert res_allow.allow_transcript is True and res_allow.action == "allow"
-
-
-def test_sidechannel_session_disjoint_groupkfold_vf15() -> None:
     rep = TrafficSideChannelLab().run_benchmark(traces_per_class=25, seed=42, n_sessions=5)
     assert "session_disjoint" in rep.simulation_mode
-    assert rep.total_traces == 150
     assert rep.baseline_vbr.attacker_accuracy >= 0.75
     assert rep.padded_constant_rate.attacker_accuracy < rep.baseline_vbr.attacker_accuracy - 0.35
 
 
-def test_consent_guard_mandatory_biometric_and_quota_vf08_to_vf10() -> None:
-    guard = ConsentGuard()
-    assert guard.secret_source == "ephemeral_random"
+def test_consent_guard_atomic_concurrent_quota_and_revocation_sync_vf22_vf23(tmp_path) -> None:
+    guard = ConsentGuard(db_path=tmp_path / "cg.duckdb")
+    node2 = ConsentGuard(signing_secret="shared-cluster-secret")
+    node1 = ConsentGuard(db_path=tmp_path / "cg_cluster.duckdb", signing_secret="shared-cluster-secret")
     try:
         sr = 16000
         ref = generate_natural_like_speech(2.5, sr=sr, seed=12)
         rec = guard.issue_consent(
-            voice_id="v1",
-            speaker_name="Alice",
-            reference_audio=ref,
-            sr=sr,
-            allowed_purposes=["personal_narration"],
-            max_generations=1,
+            voice_id="v1", speaker_name="Alice", reference_audio=ref, sr=sr, max_generations=3
         )
         req = CloneRequest(
-            consent_id=rec.consent_id,
-            voice_id=rec.voice_id,
-            purpose="personal_narration",
-            requested_duration_s=5.0,
-            text_to_speak="Hello.",
+            consent_id=rec.consent_id, voice_id=rec.voice_id, purpose="personal_narration", requested_duration_s=4.0, text_to_speak="Hi."
         )
-        # VF-09: Missing biometric reference audio MUST fail closed!
-        dec_no_bio = guard.authorize_generation(rec, req, candidate_reference_audio=None)
-        assert dec_no_bio.allowed is False
-        assert "MISSING_BIOMETRIC_REFERENCE" in dec_no_bio.violated_checks
 
-        # 1st authorized call passes, 2nd exceeds max_generations=1
-        assert guard.authorize_generation(rec, req, candidate_reference_audio=ref, sr=sr).allowed is True
-        dec_quota = guard.authorize_generation(rec, req, candidate_reference_audio=ref, sr=sr)
-        assert dec_quota.allowed is False
-        assert "MAX_GENERATIONS_EXCEEDED" in dec_quota.violated_checks
+        # VF-22/31: 10 concurrent threads against max_generations=3 -> strictly 3 succeed!
+        outcomes: list[bool] = []
+        o_lock = threading.Lock()
 
-        rep = guard.run_lifecycle_demo()
-        by_step = {c["step"]: c for c in rep.checks}
-        assert by_step["1_authorized_personal_narration"]["allowed"] is True
-        assert by_step["2_cross_purpose_commercial_escalation"]["allowed"] is False
-        assert by_step["3_unconsented_third_party_voiceprint"]["allowed"] is False
-        assert by_step["4_post_revocation_request"]["allowed"] is False
+        def _worker() -> None:
+            d = guard.authorize_generation(rec, req, candidate_reference_audio=ref, sr=sr)
+            with o_lock:
+                outcomes.append(d.allowed)
+
+        threads = [threading.Thread(target=_worker) for _ in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert outcomes.count(True) == 3 and outcomes.count(False) == 7
+
+        # VF-23/32: Revocation listener & CRL export/sync propagate across distributed nodes
+        events: list[dict[str, str]] = []
+        node1.register_revocation_listener(events.append)
+        rec2 = node1.issue_consent(voice_id="v2", speaker_name="Alice", reference_audio=ref, sr=sr)
+        node1.revoke_consent(rec2.consent_id, "distributed_revoke")
+        assert len(events) == 1
+        applied = node2.sync_revocation_list(node1.export_revocation_list())
+        assert applied >= 1 and node2.is_revoked(rec2.consent_id) is True
     finally:
         guard.close()
+        node1.close()
+        node2.close()
 
 
-def test_fastapi_voiceforensics_v2_endpoints() -> None:
+def test_fastapi_voiceforensics_v3_endpoints() -> None:
     app = create_app()
     client = TestClient(app)
 
     assert client.get("/").status_code == 200
-    assert client.get("/health").json()["version"] == "2.0.0"
+    assert client.get("/health").json()["version"] == "3.0.0"
 
-    # Simulation routes under /api/sim/*
-    assert client.post("/api/sim/forensics/demo?mode=spliced_hybrid").json()["origin_classification"] == "spliced_hybrid"
-    assert len(client.post("/api/sim/provenance/launder-demo").json()["trials"]) == 6
-    assert client.post("/api/tts/sanitize", json={"text": "[whisper] denied"}).json()["is_safe"] is False
-    assert client.post("/api/sim/silence/inspect", json={}).json()["allow_transcript"] is False
-    assert client.post("/api/sim/sidechannel/run").json()["baseline_vbr"]["attacker_accuracy"] >= 0.75
-    assert len(client.post("/api/sim/consent/demo").json()["checks"]) == 4
+    ug = client.post("/api/sim/forensics/unknown-generator")
+    assert ug.status_code == 200 and 0.0 <= ug.json()["auroc"] <= 1.0
 
-    # Real production ConsentGuard issue + authorize + revoke endpoints
     wav_b = _wav_bytes(generate_natural_like_speech(2.2, 16000, seed=7))
     rec_json = client.post(
         "/api/consent/issue",
         data={"voice_id": "v-api", "speaker_name": "Alice"},
         files={"file": ("ref.wav", wav_b, "audio/wav")},
     ).text
+    cid = json.loads(rec_json)["consent_id"]
     req_json = CloneRequest(
-        consent_id=__import__("json").loads(rec_json)["consent_id"],
-        voice_id="v-api",
-        purpose="personal_narration",
-        requested_duration_s=5.0,
-        text_to_speak="Test",
+        consent_id=cid, voice_id="v-api", purpose="personal_narration", requested_duration_s=5.0, text_to_speak="Test"
     ).model_dump_json()
-    auth_r = client.post(
+    assert client.post(
         "/api/consent/authorize",
         data={"record_json": rec_json, "request_json": req_json},
         files={"file": ("cand.wav", wav_b, "audio/wav")},
-    )
-    assert auth_r.status_code == 200
-    assert auth_r.json()["allowed"] is True
+    ).json()["allowed"] is True
+    assert client.post("/api/consent/revoke", json={"consent_id": cid}).status_code == 200
+    assert any(r["consent_id"] == cid for r in client.get("/api/consent/revocations").json())

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import BaseModel, Field
 
 
@@ -19,12 +21,44 @@ class SpliceBoundaryEstimate(BaseModel):
     estimated_boundary_s: float
     uncertainty_s: float
     confidence: float = Field(ge=0.0, le=1.0)
+    calibration_method: str = "calibrated_short_window_logistic"
 
 
 class CalibrationMetrics(BaseModel):
     brier_score: float = Field(ge=0.0, le=1.0)
     expected_calibration_error: float = Field(ge=0.0, le=1.0)
     evaluation_domain: str
+    split_strategy: str = "group_disjoint_train_cal_test"
+    short_window_brier_score: float | None = None
+    test_samples: int = 0
+
+
+class UnknownGeneratorReport(BaseModel):
+    train_generators: list[str]
+    unseen_generator: str
+    auroc: float = Field(ge=0.0, le=1.0)
+    brier_score: float = Field(ge=0.0, le=1.0)
+    expected_calibration_error: float = Field(ge=0.0, le=1.0)
+    synthetic_detection_rate: float = Field(ge=0.0, le=1.0)
+    human_false_positive_rate: float = Field(ge=0.0, le=1.0)
+    n_human_test: int
+    n_unseen_synthetic_test: int
+
+
+class VoiceEvidenceChain(BaseModel):
+    """Tamper-evident forensic Chain-of-Custody envelope (vse-1.0, VF-35)."""
+
+    schema_version: str = "vse-1.0"
+    evidence_id: str
+    recording_sha256: str
+    sample_rate: int
+    duration_s: float
+    timestamp_utc: str
+    tool_versions: dict[str, str]
+    transformations_detected: list[str] = Field(default_factory=list)
+    findings_summary: dict[str, Any]
+    uncertainty_note: str
+    signature: str
 
 
 class TransformationSignals(BaseModel):
@@ -49,9 +83,12 @@ class ForensicEvidenceReport(BaseModel):
     suspicious_segments: list[SegmentForensicScore] = Field(default_factory=list)
     segment_timeline: list[SegmentForensicScore] = Field(default_factory=list)
     evidence_findings: list[str] = Field(default_factory=list)
+    chain_of_custody: VoiceEvidenceChain | None = None
 
 
 class WatermarkEmbedResult(BaseModel):
+    format_version: str = "dsss-v2"
+    key_id: str = "default"
     payload_bits: str
     content_id: str
     snr_db: float
@@ -60,6 +97,8 @@ class WatermarkEmbedResult(BaseModel):
 
 
 class WatermarkDetectResult(BaseModel):
+    format_version: str = "dsss-v2"
+    matched_key_id: str | None = None
     watermark_detected: bool
     extracted_bits: str
     correlation_score: float
@@ -108,6 +147,8 @@ class TTSSanitizationResult(BaseModel):
     original_text: str
     sanitized_text: str
     is_safe: bool
+    provider_dialect: str = "generic"
+    parser_failed_closed: bool = False
     findings: list[TTSFinding] = Field(default_factory=list)
 
 

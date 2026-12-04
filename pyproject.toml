@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "voiceforensics"
-version = "2.0.0"
+version = "3.0.0"
 description = "Telephony-resilient deepfake & splice forensics, ASR-to-TTS watermark laundering lab, TTS output-channel sanitizer, silence-exploit guardrail, encrypted traffic side-channel lab, and ConsentGuard voice cloning protocol"
 readme = "README.md"
 license = { text = "MIT" }

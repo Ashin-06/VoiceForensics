@@ -1,10 +1,11 @@
-"""Self-Contained Interactive Forensic Case Workbench HTML Exporter (v5.5)."""
+"""Self-Contained Interactive Forensic Case Workbench HTML Exporter (v5.6)."""
 
 from __future__ import annotations
 
 import hashlib
 import html
 import json
+import secrets
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -70,15 +71,19 @@ def export_interactive_workbench_html(
         for n in investigation.provenance_graph
     )
 
+    csp_nonce = secrets.token_urlsafe(18)
+
     consent_section = ""
     if consent_evidence is not None:
         prop = consent_evidence.get("revocation_propagation", {})
+        ack_count = html.escape(str(prop.get("acknowledged_count", 0)))
+        total_consumers = html.escape(str(prop.get("total_consumers", 0)))
         consent_section = (
             '<div class="card"><h2>Consent &amp; Verified Consumer Revocation Status</h2>'
             f"<p><strong>Consent ID:</strong> <code>{html.escape(str(consent_evidence.get('consent_id', 'n/a')))}</code> · "
             f"<strong>Revoked:</strong> <code>{html.escape(str(consent_evidence.get('revoked', False)))}</code> · "
             f"<strong>Biometric State:</strong> <code>{html.escape(str(consent_evidence.get('biometric_lifecycle_state', 'unknown')))}</code> · "
-            f"<strong>Signed Acks:</strong> {prop.get('acknowledged_count', 0)}/{prop.get('total_consumers', 0)} · "
+            f"<strong>Signed Acks:</strong> {ack_count}/{total_consumers} · "
             f"<strong>Pending Alert:</strong> <code>{html.escape(str(prop.get('alert_pending_revocation', False)))}</code></p></div>"
         )
 
@@ -112,9 +117,9 @@ def export_interactive_workbench_html(
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;"/>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-{csp_nonce}'; script-src 'nonce-{csp_nonce}'; img-src data:;"/>
 <title>VoiceForensics Interactive Case Workbench - {html.escape(investigation.investigation_id)}</title>
-<style>
+<style nonce="{csp_nonce}">
   body {{ font-family: system-ui, -apple-system, sans-serif; margin: 2rem auto; max-width: 1020px; color: #0f172a; background: #f8fafc; line-height: 1.5; }}
   .card {{ background: #fff; border: 1px solid #cbd5e1; border-radius: 10px; padding: 1.2rem; margin-bottom: 1.1rem; }}
   .warn {{ background: #fffbeb; border: 1px solid #f59e0b; padding: 0.85rem; border-radius: 8px; margin-bottom: 1rem; font-size: 0.9rem; }}
@@ -129,16 +134,16 @@ def export_interactive_workbench_html(
   <div class="card">
     <h1>Interactive Forensic Case Workbench</h1>
     <p><strong>Case:</strong> <code>{html.escape(investigation.investigation_id)}</code> · <strong>Verdict:</strong> <code>{html.escape(investigation.overall_verdict)}</code> · <strong>SHA-256:</strong> <code>{html.escape(investigation.original_file_sha256[:24])}...</code></p>
-    <p><strong>Cryptographically Intact:</strong> <code>{ts.cryptographically_intact}</code> · <strong>Signer Trusted:</strong> <code>{ts.signer_trusted}</code> · <strong>Exported By:</strong> <code>{html.escape(exported_by)}</code></p>
+    <p><strong>Cryptographically Intact:</strong> <code>{html.escape(str(ts.cryptographically_intact))}</code> · <strong>Signer Trusted:</strong> <code>{html.escape(str(ts.signer_trusted))}</code> · <strong>Exported By:</strong> <code>{html.escape(exported_by)}</code></p>
   </div>
   <div class="warn"><strong>Disclaimer:</strong> {html.escape(investigation.disclaimer)}</div>
   <div class="card"><h2>Segment Anomaly Timeline</h2>{svg_timeline}</div>
   <div class="card">
     <h2>Interactive Stage &amp; Anomaly Filter</h2>
     <div class="toolbar">
-      <button onclick="filterRows('all')">All Evidence</button>
-      <button onclick="filterRows('cryptographic_fact')">Cryptographic Facts Only</button>
-      <button onclick="filterRows('algorithmic_estimate')">Algorithmic Estimates Only</button>
+      <button type="button" data-filter="all">All Evidence</button>
+      <button type="button" data-filter="cryptographic_fact">Cryptographic Facts Only</button>
+      <button type="button" data-filter="algorithmic_estimate">Algorithmic Estimates Only</button>
     </div>
     <table id="stage-table"><thead><tr><th>Stage</th><th>Status</th><th>Evidence Kind</th><th>Summary</th></tr></thead><tbody>{graph_rows}</tbody></table>
   </div>
@@ -149,13 +154,20 @@ def export_interactive_workbench_html(
   {consent_section}
   {cascade_section}
   {vsif_section}
-<script>
-function filterRows(kind) {{
-  var rows = document.querySelectorAll('#stage-table tbody tr');
-  rows.forEach(function(r) {{
-    r.style.display = (kind === 'all' || r.dataset.kind === kind) ? '' : 'none';
+<script nonce="{csp_nonce}">
+(function() {{
+  function filterRows(kind) {{
+    var rows = document.querySelectorAll('#stage-table tbody tr');
+    rows.forEach(function(r) {{
+      r.style.display = (kind === 'all' || r.dataset.kind === kind) ? '' : 'none';
+    }});
+  }}
+  document.querySelectorAll('.toolbar button[data-filter]').forEach(function(btn) {{
+    btn.addEventListener('click', function() {{
+      filterRows(btn.getAttribute('data-filter') || 'all');
+    }});
   }});
-}}
+}})();
 </script>
 </body>
 </html>"""

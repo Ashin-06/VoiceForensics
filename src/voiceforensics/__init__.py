@@ -5,6 +5,10 @@ from voiceforensics.consent.consent_guard import (
     ConsentGuard,
     sign_revocation_ack_receipt,
 )
+from voiceforensics.consent.race_tester import (
+    RevocationRaceReport,
+    RevocationRaceTester,
+)
 from voiceforensics.evidence import (
     TrustedSignerRegistry,
     VoiceEvidencePackager,
@@ -32,6 +36,7 @@ from voiceforensics.output_security.tts_sanitizer import (
     TTSSecurityGateway,
 )
 from voiceforensics.provenance.cascade_lab import (
+    CascadeStageKind,
     CascadeStageOutcome,
     CascadeStageSpec,
     CascadeSurvivalReport,
@@ -54,9 +59,10 @@ from voiceforensics.provenance.workbench import export_interactive_workbench_htm
 from voiceforensics.sidechannel.traffic_lab import TrafficSideChannelLab
 from voiceforensics.silence_exploit.silence_guard import SilenceHallucinationGuard
 
-__version__ = "5.5.0"
+__version__ = "5.6.0"
 
 __all__ = [
+    "CascadeStageKind",
     "CascadeStageOutcome",
     "CascadeStageSpec",
     "CascadeSurvivalReport",
@@ -74,6 +80,8 @@ __all__ = [
     "ProvenanceCascadeBench",
     "ProvenanceLaunderingLab",
     "ProvenanceStageNode",
+    "RevocationRaceReport",
+    "RevocationRaceTester",
     "SignedConsentRecord",
     "SilenceHallucinationGuard",
     "SpreadSpectrumWatermarker",

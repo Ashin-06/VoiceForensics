@@ -198,7 +198,7 @@ def test_all_non_health_routes_require_auth_and_server_transcribed_consent_vf36_
         consent_transcriber=lambda _a, _sr: spoken_holder["text"],
     )
     client = TestClient(app)
-    assert client.get("/health").json() == {"status": "ok", "service": "voiceforensics", "version": "5.5.0"}
+    assert client.get("/health").json() == {"status": "ok", "service": "voiceforensics", "version": "5.6.0"}
 
     for route in app.routes:
         if isinstance(route, APIRoute) and route.path.startswith("/api/"):
@@ -243,7 +243,7 @@ def test_all_non_health_routes_require_auth_and_server_transcribed_consent_vf36_
     assert rec_r.status_code == 200
     cid = json.loads(rec_r.text)["consent_id"]
     assert client.delete(f"/api/consent/{cid}/biometric", headers=hdr).json()["biometric_deleted"] is True
-    assert TestClient(create_sim_app()).get("/health").json()["version"] == "5.5.0"
+    assert TestClient(create_sim_app()).get("/health").json()["version"] == "5.6.0"
 
 
 def test_top_level_exports_investigator_html_and_consent_evidence(tmp_path) -> None:
@@ -258,7 +258,7 @@ def test_top_level_exports_investigator_html_and_consent_evidence(tmp_path) -> N
     )
     from voiceforensics.cli import app as cli_app
 
-    assert voiceforensics.__version__ == "5.5.0"
+    assert voiceforensics.__version__ == "5.6.0"
     sr = 16000
     spliced, _ = splice_audio(
         generate_natural_like_speech(2.0, sr, seed=5),
@@ -755,11 +755,11 @@ def test_v55_provenance_cascade_lab_and_interactive_workbench(tmp_path) -> None:
     sr = 16000
     syn = generate_synthetic_like_speech(2.4, sr=sr, seed=17)
 
-    # ProvenanceCascadeBench: cumulative DSP transforms track watermark/rhythm/forensic breakdown
+    # ProvenanceCascadeBench: Stage 0 baseline + 6 cumulative DSP transforms
     cascade_rep = voiceforensics.ProvenanceCascadeBench().run_cascade(
         syn, sr=sr, content_id="vf55-cascade", expected_synthetic=True
     )
-    assert cascade_rep.total_stages == 6 and len(cascade_rep.stages) == 6
+    assert cascade_rep.total_stages == 6 and len(cascade_rep.stages) == 7 and cascade_rep.stages[0].stage_index == 0
     assert cascade_rep.simulation_scope == "dsp_acoustic_cascade"
 
     # Interactive Case Workbench HTML + SHA-256 manifest
@@ -779,3 +779,93 @@ def test_v55_provenance_cascade_lab_and_interactive_workbench(tmp_path) -> None:
     assert "alice@example.com" not in html_txt
     manifest = json.loads(wb_path.with_suffix(".workbench.manifest.json").read_text(encoding="utf-8"))
     assert manifest["schema_version"] == "vf-workbench-export-v1"
+
+
+
+def test_v56_cascade_hardening_nonce_csp_and_revocation_race_tester_vf56_to_vf59(tmp_path) -> None:
+    import re
+
+    import voiceforensics
+    from voiceforensics.audio_io import generate_synthetic_like_speech
+
+    sr = 16000
+    syn = generate_synthetic_like_speech(2.4, sr=sr, seed=17)
+
+    # VF-56 + VF-58: Strict stage enum & parameter validation
+    try:
+        voiceforensics.CascadeStageSpec(name="bad-kind", kind="unknown_transform")  # type: ignore[arg-type]
+        raise AssertionError("Unknown cascade stage kind must be rejected")
+    except ValueError:
+        pass
+
+    try:
+        voiceforensics.CascadeStageSpec(
+            name="bad-band",
+            kind=voiceforensics.CascadeStageKind.BANDPASS,
+            params={"low_hz": 3000.0, "high_hz": 1200.0},
+        )
+        raise AssertionError("Inverted bandpass bounds must be rejected")
+    except ValueError:
+        pass
+
+    try:
+        voiceforensics.CascadeStageSpec(
+            name="bad-noise",
+            kind=voiceforensics.CascadeStageKind.NOISE_SNR,
+            params={"snr_db": float("nan")},
+        )
+        raise AssertionError("Non-finite snr_db must be rejected")
+    except ValueError:
+        pass
+
+    # VF-57 + VF-58: Stage 0 baseline + SHA-256 chain + separated survival booleans
+    bench = voiceforensics.ProvenanceCascadeBench()
+    rep = bench.run_cascade(syn, sr=sr, content_id="vf56-cascade", expected_synthetic=True)
+    assert rep.baseline_passed is True
+    assert rep.stages[0].stage_name == "baseline_embedded"
+    assert rep.stages[0].input_sha256 != rep.stages[0].output_sha256
+    assert rep.stages[1].input_sha256 == rep.stages[0].output_sha256
+    assert isinstance(rep.watermark_survived, bool)
+    assert isinstance(rep.rhythm_signature_survived, bool)
+    assert isinstance(rep.forensic_classifier_survived, bool)
+    assert rep.overall_provenance_survived == rep.provenance_survived_all_stages
+
+    # VF-59: Nonce-based CSP removing 'unsafe-inline' & inline onclick handlers + XSS escaping
+    inv_rep = voiceforensics.VoiceInvestigator().investigate(syn, sr=sr, source_label="vf59_case.wav")
+    wb1 = voiceforensics.export_interactive_workbench_html(
+        inv_rep,
+        tmp_path / "wb1.html",
+        consent_evidence={
+            "consent_id": "<script>alert(1)</script>",
+            "revoked": True,
+            "biometric_lifecycle_state": "erased",
+            "revocation_propagation": {
+                "acknowledged_count": "<img src=x onerror=alert(1)>",
+                "total_consumers": 1,
+                "alert_pending_revocation": False,
+            },
+        },
+        cascade_report=rep,
+        exported_by="<b>ops</b>",
+    )
+    wb2 = voiceforensics.export_interactive_workbench_html(inv_rep, tmp_path / "wb2.html")
+    txt1 = wb1.read_text(encoding="utf-8")
+    txt2 = wb2.read_text(encoding="utf-8")
+    assert "'unsafe-inline'" not in txt1
+    assert "onclick=" not in txt1
+    assert "<script>alert(1)</script>" not in txt1 and "&lt;script&gt;alert(1)&lt;/script&gt;" in txt1
+    assert "<img src=x onerror=alert(1)>" not in txt1
+    m1 = re.search(r"script-src 'nonce-([^']+)'", txt1)
+    m2 = re.search(r"script-src 'nonce-([^']+)'", txt2)
+    assert m1 is not None and m2 is not None and m1.group(1) != m2.group(1)
+
+    # RevocationRaceTester: concurrent auth vs revocation, failure -> restart -> stale block -> retry -> ack
+    race_rep = voiceforensics.RevocationRaceTester(tmp_path / "race_v56.duckdb").run_race_test()
+    assert race_rep.race_invariants_passed is True
+    assert race_rep.worker_a_initial_authorized is True
+    assert race_rep.initial_outbox_delivery_failed is True
+    assert race_rep.stale_worker_after_restart_blocked is True
+    assert race_rep.post_revocation_execution_leaked is False
+    assert race_rep.retry_delivery_succeeded is True
+    assert race_rep.signed_ack_accepted is True
+    assert race_rep.pending_count_after_ack == 0 and race_rep.acknowledged_count_after_ack == 1

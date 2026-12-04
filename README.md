@@ -1,14 +1,20 @@
-# VoiceForensics & ProvenanceLab (v5.5)
+# VoiceForensics & ProvenanceLab (v5.6)
 
 [![CI](https://github.com/Ashin-06/VoiceForensics/actions/workflows/ci.yml/badge.svg)](https://github.com/Ashin-06/VoiceForensics/actions/workflows/ci.yml)
 ![Python 3.11-3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-**Multi-Stage Provenance Laundering Cascade Lab (`ProvenanceCascadeBench`), Interactive Case Workbench (`export_interactive_workbench_html`), Verifiable Consumer Revocation Network (`VF-51`–`VF-53`), Strict Leakage-Free Evaluation (`VF-54`), and Accurate Biometric Erasure Logs (`VF-55`).**
+**Revocation-to-Execution Race Tester (`RevocationRaceTester`), Hardened Cascade Lab (`VF-56`–`VF-58`), Nonce-CSP Case Workbench (`VF-59`), Verifiable Consumer Revocation Network (`VF-51`–`VF-53`), and Leakage-Free Evaluation (`VF-54`–`VF-55`).**
 
 > **Research & Legal Disclaimer:** Default deepfake detectors are calibrated on locally synthesized acoustic priors and have **not** yet been evaluated on ASVspoof 5 or In-the-Wild commercial deepfake corpora. `ExternalDatasetEvaluator` strictly rejects duplicate audio and cross-partition speaker leakage by default, evaluates non-abstained samples only, and keeps `external_benchmark_certified=False` unless independently audited.
 
 ---
+
+## v5.6 Race Testing, Hardened Cascade & Nonce-CSP Workbench
+
+- **Revocation-to-Execution Race Tester (`RevocationRaceTester`)**: Concurrently races voice cloning authorization against consent revocation, simulated outbox webhook failure, worker restart with stale consent rejection, retry webhook dispatch, and cryptographically signed consumer acknowledgments (`race_invariants_passed`).
+- **Cascade Schema & Baseline Hardening (`VF-56`–`VF-58`)**: Enforces strict `CascadeStageKind` enum and finite parameter validation, executes a Stage 0 `baseline_embedded` check prior to DSP degradation, hashes `input_sha256`/`output_sha256` per stage, and separates `watermark_survived`, `rhythm_signature_survived`, `forensic_classifier_survived`, and `overall_provenance_survived`.
+- **Nonce-CSP Interactive Workbench (`VF-59`)**: Replaces `'unsafe-inline'` and inline `onclick` attributes with a fresh cryptographic CSP nonce per export, `data-filter` + `addEventListener`, and HTML-escaped telemetry counters.
 
 ## v5.5 Cascade Provenance & Interactive Workbench Upgrades
 

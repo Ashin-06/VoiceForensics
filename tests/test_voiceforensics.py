@@ -198,7 +198,7 @@ def test_all_non_health_routes_require_auth_and_server_transcribed_consent_vf36_
         consent_transcriber=lambda _a, _sr: spoken_holder["text"],
     )
     client = TestClient(app)
-    assert client.get("/health").json() == {"status": "ok", "service": "voiceforensics", "version": "5.3.0"}
+    assert client.get("/health").json() == {"status": "ok", "service": "voiceforensics", "version": "5.4.0"}
 
     for route in app.routes:
         if isinstance(route, APIRoute) and route.path.startswith("/api/"):
@@ -243,7 +243,7 @@ def test_all_non_health_routes_require_auth_and_server_transcribed_consent_vf36_
     assert rec_r.status_code == 200
     cid = json.loads(rec_r.text)["consent_id"]
     assert client.delete(f"/api/consent/{cid}/biometric", headers=hdr).json()["biometric_deleted"] is True
-    assert TestClient(create_sim_app()).get("/health").json()["version"] == "5.3.0"
+    assert TestClient(create_sim_app()).get("/health").json()["version"] == "5.4.0"
 
 
 def test_top_level_exports_investigator_html_and_consent_evidence(tmp_path) -> None:
@@ -258,7 +258,7 @@ def test_top_level_exports_investigator_html_and_consent_evidence(tmp_path) -> N
     )
     from voiceforensics.cli import app as cli_app
 
-    assert voiceforensics.__version__ == "5.3.0"
+    assert voiceforensics.__version__ == "5.4.0"
     sr = 16000
     spliced, _ = splice_audio(
         generate_natural_like_speech(2.0, sr, seed=5),
@@ -430,7 +430,7 @@ def test_v53_external_eval_abstention_split_and_consent_revocation_vf47_to_vf50(
     sf.write(p_syn, syn, sr)
     sf.write(p_dup, hum, sr)
 
-    # VF-47/VF-48: abstention-aware evaluation, duplicate & speaker-overlap checks, honest certification flag
+    # VF-47/VF-48: abstention-aware evaluation, duplicate & speaker-overlap inspection when opt-out strictness
     rep_ext = voiceforensics.ExternalDatasetEvaluator().evaluate_manifest(
         "v53_audit_manifest",
         [
@@ -438,6 +438,8 @@ def test_v53_external_eval_abstention_split_and_consent_revocation_vf47_to_vf50(
             voiceforensics.ExternalEvalSample(audio_path=str(p_dup), is_synthetic=False, speaker_id="spk-shared", split_partition="eval"),
             voiceforensics.ExternalEvalSample(audio_path=str(p_syn), is_synthetic=True, speaker_id="spk-syn", split_partition="eval"),
         ],
+        reject_duplicates=False,
+        reject_speaker_overlap=False,
     )
     assert rep_ext.manifest_integrity_verified is True
     assert rep_ext.external_benchmark_certified is False
@@ -446,15 +448,19 @@ def test_v53_external_eval_abstention_split_and_consent_revocation_vf47_to_vf50(
     assert rep_ext.underpowered is True
     assert 0.0 <= rep_ext.coverage <= 1.0 and 0.0 <= rep_ext.abstention_rate <= 1.0
 
-    # VF-49/VF-50: Fail-closed inconclusive anti-spoof, consumer tracking, revocation ack & consent evidence API
+    # VF-49/VF-50 + VF-51: Fail-closed inconclusive anti-spoof, consumer credential binding & consent evidence API
     spoken = {"phrase": ""}
     app = create_app(
         db_path=tmp_path / "vf_consent_v53.duckdb",
         api_token="vf53-token",
+        consumer_identities={
+            "elevenlabs-worker-1": ("cons-bearer-1", "cons-hmac-1", "elevenlabs", "dubbing-app"),
+        },
         consent_transcriber=lambda _a, _sr: spoken["phrase"],
     )
     client = TestClient(app)
     hdr = {"X-API-Token": "vf53-token"}
+    cons_hdr = {"X-Consumer-Token": "cons-bearer-1"}
     wav_buf_path = tmp_path / "hum_ref.wav"
     sf.write(wav_buf_path, hum, sr)
     wav_bytes = wav_buf_path.read_bytes()
@@ -472,7 +478,7 @@ def test_v53_external_eval_abstention_split_and_consent_revocation_vf47_to_vf50(
     )
     assert res_sil.status_code == 400 and "CONSENT_CHALLENGE_SPOOF_OR_INCONCLUSIVE" in res_sil.json()["detail"]
 
-    # L3 issuance + consumer tracking + revocation propagation + acknowledgement
+    # L3 issuance + consumer tracking + revocation propagation + authenticated signed acknowledgement
     ch_ok = client.post("/api/consent/challenge", headers=hdr, json={"voice_id": "v-l3"}).json()
     spoken["phrase"] = ch_ok["spoken_phrase"]
     res_ok = client.post(
@@ -519,20 +525,224 @@ def test_v53_external_eval_abstention_split_and_consent_revocation_vf47_to_vf50(
 
     rev_res = client.post("/api/consent/revoke", headers=hdr, json={"consent_id": cid, "reason": "user_opt_out"})
     assert rev_res.status_code == 200 and rev_res.json()["already_revoked"] is False
+    rev_ev_id = rev_res.json()["revocation_event_id"]
 
     ev_pre = client.get(f"/api/consent/{cid}/evidence", headers=hdr).json()
     assert ev_pre["revocation_propagation"]["pending_consumers"] == ["elevenlabs-worker-1"]
+    assert ev_pre["revocation_propagation"]["alert_pending_revocation"] is True
 
+    receipt = voiceforensics.sign_revocation_ack_receipt(
+        consent_id=cid,
+        revocation_event_id=rev_ev_id,
+        consumer_id="elevenlabs-worker-1",
+        provider="elevenlabs",
+        application="dubbing-app",
+        consumer_secret="cons-hmac-1",
+    )
     ack_res = client.post(
         "/api/consent/acknowledge-revocation",
-        headers=hdr,
-        json={"consent_id": cid, "consumer_id": "elevenlabs-worker-1", "ack_id": "ack-001"},
+        headers=cons_hdr,
+        json={
+            "consent_id": cid,
+            "consumer_id": "elevenlabs-worker-1",
+            "revocation_event_id": rev_ev_id,
+            "receipt_signature": receipt["receipt_signature"],
+            "receipt_timestamp_utc": receipt["timestamp_utc"],
+            "ack_id": "ack-001",
+        },
     )
-    assert ack_res.status_code == 200 and ack_res.json()["ack_id"] == "ack-001"
+    assert ack_res.status_code == 200 and ack_res.json()["ack_id"] == "ack-001" and ack_res.json()["receipt_verified"] is True
 
     ev_res = client.get(f"/api/consent/{cid}/evidence", headers=hdr)
     assert ev_res.status_code == 200
     ev = ev_res.json()
     assert ev["revocation_propagation"]["acknowledged_count"] == 1
     assert ev["revocation_propagation"]["pending_consumers"] == []
+    assert ev["revocation_propagation"]["alert_pending_revocation"] is False
     assert any(e["event_type"] == "revocation_acknowledged" for e in ev["consent_events"])
+
+
+def test_v54_verifiable_revocation_network_outbox_strict_eval_and_expiry_erasure_vf51_to_vf55(tmp_path) -> None:
+    import time
+
+    import soundfile as sf
+    from fastapi.testclient import TestClient
+
+    import voiceforensics
+    from voiceforensics.api import create_app
+    from voiceforensics.audio_io import (
+        generate_natural_like_speech,
+        generate_synthetic_like_speech,
+    )
+
+    sr = 16000
+    hum = generate_natural_like_speech(2.2, sr, seed=11)
+    syn = generate_synthetic_like_speech(2.2, sr, seed=22)
+    p_hum = tmp_path / "hum_54.wav"
+    p_dup = tmp_path / "hum_54_dup.wav"
+    p_syn = tmp_path / "syn_54.wav"
+    sf.write(p_hum, hum, sr)
+    sf.write(p_dup, hum, sr)
+    sf.write(p_syn, syn, sr)
+
+    # VF-54: strict mode REJECTS duplicates and cross-partition leakage by default
+    strict_bad = voiceforensics.ExternalDatasetEvaluator().evaluate_manifest(
+        "vf54_leaky",
+        [
+            voiceforensics.ExternalEvalSample(audio_path=str(p_hum), is_synthetic=False, speaker_id="s1", split_partition="train"),
+            voiceforensics.ExternalEvalSample(audio_path=str(p_dup), is_synthetic=False, speaker_id="s1", split_partition="test"),
+            voiceforensics.ExternalEvalSample(audio_path=str(p_syn), is_synthetic=True, speaker_id="s2", split_partition="test"),
+        ],
+    )
+    assert strict_bad.evaluation_status == "invalid_leakage_or_duplicates"
+    assert strict_bad.auroc is None and len(strict_bad.validation_errors) >= 2
+
+    dedup_ok = voiceforensics.ExternalDatasetEvaluator().evaluate_manifest(
+        "vf54_dedup",
+        [
+            voiceforensics.ExternalEvalSample(audio_path=str(p_hum), is_synthetic=False, speaker_id="s1", split_partition="train"),
+            voiceforensics.ExternalEvalSample(audio_path=str(p_dup), is_synthetic=False, speaker_id="s1", split_partition="test"),
+            voiceforensics.ExternalEvalSample(audio_path=str(p_syn), is_synthetic=True, speaker_id="s2", split_partition="test"),
+        ],
+        dataset_source="internal_qa_corpus",
+        dataset_license="CC-BY-4.0",
+        deduplicate=True,
+        reject_speaker_overlap=False,
+    )
+    assert dedup_ok.deduplicated_count == 1 and dedup_ok.metadata_complete is True and dedup_ok.auroc is not None
+
+    # VF-51/VF-52/VF-53: Consumer-bound credentials, spoofing block, pre-revocation block, append-only & outbox retry
+    spoken = {"phrase": ""}
+    app = create_app(
+        db_path=tmp_path / "vf54_net.duckdb",
+        api_token="vf54-owner-tok",
+        consumer_identities={
+            "consumer-A": ("tok-A", "sec-A", "elevenlabs", "app-a"),
+            "consumer-B": ("tok-B", "sec-B", "minimax", "app-b"),
+        },
+        consent_transcriber=lambda _a, _sr: spoken["phrase"],
+    )
+    client = TestClient(app)
+    hdr = {"X-API-Token": "vf54-owner-tok"}
+    wav_bytes = p_hum.read_bytes()
+
+    ch = client.post("/api/consent/challenge", headers=hdr, json={"voice_id": "v-54"}).json()
+    spoken["phrase"] = ch["spoken_phrase"]
+    rec_res = client.post(
+        "/api/consent/issue",
+        headers=hdr,
+        data={"voice_id": "v-54", "speaker_name": "Alice", "challenge_id": ch["challenge_id"]},
+        files={"file": ("h.wav", wav_bytes, "audio/wav")},
+    )
+    assert rec_res.status_code == 200
+    cid = rec_res.json()["consent_id"]
+
+    # Authorize Consumer-A only
+    clone_req = {
+        "consent_id": cid,
+        "voice_id": "v-54",
+        "purpose": "personal_narration",
+        "platform": "voiceforensics_sdk",
+        "text_to_speak": "Hi",
+        "requested_duration_s": 3.0,
+    }
+    assert (
+        client.post(
+            "/api/consent/authorize",
+            headers=hdr,
+            data={
+                "record_json": rec_res.text,
+                "request_json": json.dumps(clone_req),
+                "consumer_id": "consumer-A",
+                "provider": "elevenlabs",
+                "application": "app-a",
+            },
+            files={"file": ("c.wav", wav_bytes, "audio/wav")},
+        ).json()["allowed"]
+        is True
+    )
+
+    # VF-52: Pre-revocation acknowledgment MUST fail!
+    pre_rcpt = voiceforensics.sign_revocation_ack_receipt(
+        consent_id=cid,
+        revocation_event_id="rev-not-yet",
+        consumer_id="consumer-A",
+        provider="elevenlabs",
+        application="app-a",
+        consumer_secret="sec-A",
+    )
+    assert (
+        client.post(
+            "/api/consent/acknowledge-revocation",
+            headers={"X-Consumer-Token": "tok-A"},
+            json={
+                "consent_id": cid,
+                "consumer_id": "consumer-A",
+                "revocation_event_id": "rev-not-yet",
+                "receipt_signature": pre_rcpt["receipt_signature"],
+                "receipt_timestamp_utc": pre_rcpt["timestamp_utc"],
+            },
+        ).status_code
+        == 400
+    )
+
+    # Revoke queues PENDING row in revocation_outbox; simulate delivery failure -> retry -> delivery
+    rev_ev_id = client.post("/api/consent/revoke", headers=hdr, json={"consent_id": cid, "reason": "revoke"}).json()["revocation_event_id"]
+    cg = app.state.consent_guard
+    t_now = time.time()
+    d1 = cg.dispatch_revocation_outbox(lambda _p: False, consent_id=cid, base_backoff_s=1.0, now=t_now + 0.1)
+    assert d1["rescheduled"] == 1
+    d2 = cg.dispatch_revocation_outbox(lambda _p: True, consent_id=cid, base_backoff_s=1.0, now=t_now + 5.0)
+    assert d2["delivered_awaiting_signed_ack"] == 1
+    # Outbox delivery alone still leaves alert_pending_revocation=True!
+    assert cg.get_revocation_propagation_status(cid)["alert_pending_revocation"] is True
+
+    real_rcpt = voiceforensics.sign_revocation_ack_receipt(
+        consent_id=cid,
+        revocation_event_id=rev_ev_id,
+        consumer_id="consumer-A",
+        provider="elevenlabs",
+        application="app-a",
+        consumer_secret="sec-A",
+    )
+    # VF-51: Owner API token CANNOT forge consumer ack (403); Consumer-B CANNOT forge Consumer-A ack (403)
+    for bad_hdr in (hdr, {"X-Consumer-Token": "tok-B"}):
+        assert (
+            client.post(
+                "/api/consent/acknowledge-revocation",
+                headers=bad_hdr,
+                json={
+                    "consent_id": cid,
+                    "consumer_id": "consumer-A",
+                    "revocation_event_id": rev_ev_id,
+                    "receipt_signature": real_rcpt["receipt_signature"],
+                    "receipt_timestamp_utc": real_rcpt["timestamp_utc"],
+                },
+            ).status_code
+            == 403
+        )
+
+    # Legitimate Consumer-A ack succeeds (200); duplicate ack is rejected (409 append-only!)
+    ack_payload = {
+        "consent_id": cid,
+        "consumer_id": "consumer-A",
+        "revocation_event_id": rev_ev_id,
+        "receipt_signature": real_rcpt["receipt_signature"],
+        "receipt_timestamp_utc": real_rcpt["timestamp_utc"],
+    }
+    assert client.post("/api/consent/acknowledge-revocation", headers={"X-Consumer-Token": "tok-A"}, json=ack_payload).status_code == 200
+    assert client.post("/api/consent/acknowledge-revocation", headers={"X-Consumer-Token": "tok-A"}, json=ack_payload).status_code == 409
+
+    # VF-55: Expiry-driven biometric purge MUST log biometric_erasure_log + consent_events
+    exp_guard = voiceforensics.ConsentGuard()
+    try:
+        rec_exp = exp_guard.issue_consent("v-exp", "Bob", hum, sr=sr, ttl_seconds=60.0)
+        purged = exp_guard.purge_expired_biometrics(now=rec_exp.scope.expires_at + 10.0)
+        assert purged == 1
+        ev_exp = exp_guard.export_consent_evidence(rec_exp.consent_id, record=rec_exp)
+        assert ev_exp["biometric_lifecycle_state"] == "expired_purged"
+        assert ev_exp["biometric_erased"] is True
+        assert any(e["event_type"] == "biometric_expired_purged" for e in ev_exp["consent_events"])
+        assert "external backups" in ev_exp["backup_and_external_copy_disclaimer"]
+    finally:
+        exp_guard.close()

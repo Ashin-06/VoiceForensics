@@ -1,7 +1,10 @@
 """VoiceForensics & ProvenanceLab: Deepfake, Laundering, Consent & TTS Security Suite."""
 
 from voiceforensics.api import create_app, create_sim_app
-from voiceforensics.consent.consent_guard import ConsentGuard
+from voiceforensics.consent.consent_guard import (
+    ConsentGuard,
+    sign_revocation_ack_receipt,
+)
 from voiceforensics.evidence import (
     TrustedSignerRegistry,
     VoiceEvidencePackager,
@@ -13,6 +16,8 @@ from voiceforensics.forensics.external_eval import (
     ExternalDatasetEvaluator,
     ExternalEvalSample,
     ExternalEvaluationReport,
+    ManifestValidationReport,
+    validate_external_manifest,
 )
 from voiceforensics.models import (
     CloneRequest,
@@ -42,7 +47,7 @@ from voiceforensics.provenance.watermark import (
 from voiceforensics.sidechannel.traffic_lab import TrafficSideChannelLab
 from voiceforensics.silence_exploit.silence_guard import SilenceHallucinationGuard
 
-__version__ = "5.3.0"
+__version__ = "5.4.0"
 
 __all__ = [
     "CloneRequest",
@@ -54,6 +59,7 @@ __all__ = [
     "ExternalEvalSample",
     "ExternalEvaluationReport",
     "ForensicEvidenceReport",
+    "ManifestValidationReport",
     "ManipulationTimelineEvent",
     "ProvenanceLaunderingLab",
     "ProvenanceStageNode",
@@ -74,6 +80,8 @@ __all__ = [
     "create_app",
     "create_sim_app",
     "export_case_report_html",
+    "sign_revocation_ack_receipt",
+    "validate_external_manifest",
     "verify_chain_with_public_key",
     "verify_self_signed_integrity_only",
 ]

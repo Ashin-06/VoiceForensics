@@ -87,6 +87,23 @@ def _phrase_matches(transcribed: str, expected: str) -> bool:
     return (matched / len(e_toks)) >= 0.85
 
 
+def sign_revocation_ack_receipt(
+    *,
+    consent_id: str,
+    revocation_event_id: str,
+    consumer_id: str,
+    provider: str,
+    application: str,
+    consumer_secret: str,
+    timestamp_utc: str | None = None,
+) -> dict[str, str]:
+    """Sign a consumer-bound, revocation-event-bound HMAC-SHA256 acknowledgment receipt (VF-51/52)."""
+    ts = timestamp_utc or datetime.now(UTC).isoformat()
+    payload = f"{consent_id}|{revocation_event_id}|{consumer_id}|{provider}|{application}|{ts}".encode()
+    sig = hmac.new(consumer_secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    return {"timestamp_utc": ts, "receipt_signature": sig}
+
+
 class ConsentGuard:
     """Enforces server-transcribed audio consent, AES-256-GCM biometric storage, deletion & voice quotas."""
 
@@ -146,6 +163,7 @@ class ConsentGuard:
                 """
                 CREATE TABLE IF NOT EXISTS consent_revocations (
                     consent_id VARCHAR PRIMARY KEY,
+                    revocation_event_id VARCHAR NOT NULL DEFAULT '',
                     revoked_at VARCHAR NOT NULL,
                     reason VARCHAR NOT NULL,
                     revoked_by VARCHAR NOT NULL
@@ -217,6 +235,64 @@ class ConsentGuard:
                     revocation_ack_at VARCHAR,
                     revocation_ack_id VARCHAR,
                     PRIMARY KEY (consent_id, consumer_id)
+                )
+                """
+            )
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS consumer_credentials (
+                    consumer_id VARCHAR PRIMARY KEY,
+                    provider VARCHAR NOT NULL,
+                    application VARCHAR NOT NULL,
+                    encrypted_secret VARCHAR NOT NULL,
+                    secret_sha256 VARCHAR NOT NULL,
+                    registered_at VARCHAR NOT NULL,
+                    active BOOLEAN NOT NULL DEFAULT TRUE
+                )
+                """
+            )
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS revocation_outbox (
+                    outbox_id VARCHAR PRIMARY KEY,
+                    consent_id VARCHAR NOT NULL,
+                    revocation_event_id VARCHAR NOT NULL,
+                    consumer_id VARCHAR NOT NULL,
+                    status VARCHAR NOT NULL,
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    next_retry_at DOUBLE NOT NULL,
+                    last_attempt_at VARCHAR,
+                    last_error VARCHAR,
+                    created_at VARCHAR NOT NULL,
+                    UNIQUE (consent_id, revocation_event_id, consumer_id)
+                )
+                """
+            )
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS revocation_acknowledgments (
+                    ack_id VARCHAR PRIMARY KEY,
+                    consent_id VARCHAR NOT NULL,
+                    revocation_event_id VARCHAR NOT NULL,
+                    consumer_id VARCHAR NOT NULL,
+                    provider VARCHAR NOT NULL,
+                    application VARCHAR NOT NULL,
+                    receipt_signature VARCHAR NOT NULL,
+                    acknowledged_at VARCHAR NOT NULL,
+                    UNIQUE (consent_id, revocation_event_id, consumer_id)
+                )
+                """
+            )
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS biometric_erasure_log (
+                    erasure_id VARCHAR PRIMARY KEY,
+                    consent_id VARCHAR NOT NULL,
+                    erasure_type VARCHAR NOT NULL,
+                    erased_data_classes_json VARCHAR NOT NULL,
+                    actor VARCHAR NOT NULL,
+                    timestamp_utc VARCHAR NOT NULL,
+                    notes VARCHAR NOT NULL
                 )
                 """
             )
@@ -559,61 +635,174 @@ class ConsentGuard:
             signature=sig,
         )
 
+    def _encrypt_secret(self, consumer_id: str, secret: str) -> str:
+        nonce = os.urandom(12)
+        ct = self._aesgcm.encrypt(nonce, secret.encode("utf-8"), f"cred:{consumer_id}".encode())
+        return f"{nonce.hex()}:{ct.hex()}"
+
+    def _decrypt_secret(self, consumer_id: str, blob: str) -> str:
+        nonce_hex, ct_hex = blob.split(":", 1)
+        pt = self._aesgcm.decrypt(
+            bytes.fromhex(nonce_hex), bytes.fromhex(ct_hex), f"cred:{consumer_id}".encode()
+        )
+        return pt.decode("utf-8")
+
+    def register_consumer_credential(
+        self,
+        consumer_id: str,
+        *,
+        provider: str,
+        application: str,
+        consumer_secret: str,
+    ) -> dict[str, str]:
+        """Register an authenticated downstream consumer credential for signed revocation acks (VF-51)."""
+        ts = datetime.now(UTC).isoformat()
+        enc_secret = self._encrypt_secret(consumer_id, consumer_secret)
+        sec_sha = f"sha256:{hashlib.sha256(consumer_secret.encode('utf-8')).hexdigest()}"
+        with self._lock, self._conn() as con:
+            con.execute(
+                """
+                INSERT OR REPLACE INTO consumer_credentials
+                (consumer_id, provider, application, encrypted_secret, secret_sha256, registered_at, active)
+                VALUES (?, ?, ?, ?, ?, ?, TRUE)
+                """,
+                [consumer_id, provider, application, enc_secret, sec_sha, ts],
+            )
+        return {
+            "consumer_id": consumer_id,
+            "provider": provider,
+            "application": application,
+            "secret_sha256": sec_sha,
+            "registered_at": ts,
+        }
+
     def delete_biometric_data(self, consent_id: str, deleted_by: str = "owner") -> bool:
-        """Delete encrypted voiceprint template for GDPR/right-to-erasure while keeping revocation status (VF-38)."""
+        """Delete encrypted voiceprint template and record immutable erasure audit log (VF-38/VF-55)."""
+        ts = datetime.now(UTC).isoformat()
         with self._lock, self._conn() as con:
             row = con.execute("SELECT 1 FROM consent_voiceprints WHERE consent_id = ?", [consent_id]).fetchone()
             existed = row is not None
             con.execute("DELETE FROM consent_voiceprints WHERE consent_id = ?", [consent_id])
-            self._log_event(con, consent_id, "biometric_deleted", deleted_by, {"existed": existed})
+            erasure_id = f"er-{uuid.uuid4().hex[:10]}"
+            erased_classes = ["encrypted_voiceprint_embedding"] if existed else []
+            con.execute(
+                "INSERT INTO biometric_erasure_log VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    erasure_id,
+                    consent_id,
+                    "explicitly_deleted",
+                    json.dumps(erased_classes),
+                    deleted_by,
+                    ts,
+                    "Direct right-to-erasure deletion of active encrypted voiceprint; external backups or prior third-party copies are outside local DB control.",
+                ],
+            )
+            self._log_event(
+                con,
+                consent_id,
+                "biometric_deleted",
+                deleted_by,
+                {"existed": existed, "erasure_id": erasure_id, "erased_data_classes": erased_classes},
+            )
         self.revoke_consent(consent_id, reason="biometric_data_deleted", revoked_by=deleted_by)
         return existed
 
     def purge_expired_biometrics(self, now: float | None = None) -> int:
+        """Purge expired voiceprints and record per-consent erasure & consent events (VF-55)."""
         cutoff = float(now if now is not None else time.time())
+        ts = datetime.now(UTC).isoformat()
         with self._lock, self._conn() as con:
-            row = con.execute("SELECT COUNT(*) FROM consent_voiceprints WHERE expires_at < ?", [cutoff]).fetchone()
-            count = int(row[0]) if row else 0
+            rows = con.execute(
+                "SELECT consent_id, expires_at FROM consent_voiceprints WHERE expires_at < ?",
+                [cutoff],
+            ).fetchall()
+            if not rows:
+                return 0
             con.execute("DELETE FROM consent_voiceprints WHERE expires_at < ?", [cutoff])
-        return count
+            for cid_raw, exp_at in rows:
+                cid = str(cid_raw)
+                erasure_id = f"er-{uuid.uuid4().hex[:10]}"
+                con.execute(
+                    "INSERT INTO biometric_erasure_log VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        erasure_id,
+                        cid,
+                        "expired_purged",
+                        json.dumps(["encrypted_voiceprint_embedding"]),
+                        "retention_sweeper",
+                        ts,
+                        f"TTL expired ({float(exp_at):.3f} < {cutoff:.3f}); audit events & sha256 commitment retained.",
+                    ],
+                )
+                self._log_event(
+                    con,
+                    cid,
+                    "biometric_expired_purged",
+                    "retention_sweeper",
+                    {"erasure_id": erasure_id, "expired_at": float(exp_at), "purged_at_epoch": cutoff},
+                )
+        return len(rows)
 
     def revoke_consent(
         self, consent_id: str, reason: str = "speaker_withdrew_consent", revoked_by: str = "system"
     ) -> dict[str, object]:
         ts = datetime.now(UTC).isoformat()
+        now_epoch = time.time()
         with self._lock:
             with self._conn() as con:
                 existing = con.execute(
-                    "SELECT revoked_at, reason, revoked_by FROM consent_revocations WHERE consent_id = ?",
+                    "SELECT revocation_event_id, revoked_at, reason, revoked_by FROM consent_revocations WHERE consent_id = ?",
                     [consent_id],
                 ).fetchone()
                 if existing is not None:
-                    e_ts, e_rsn, e_by = str(existing[0]), str(existing[1]), str(existing[2])
+                    rev_ev_id, e_ts, e_rsn, e_by = (
+                        str(existing[0]),
+                        str(existing[1]),
+                        str(existing[2]),
+                        str(existing[3]),
+                    )
                     return {
                         "consent_id": consent_id,
+                        "revocation_event_id": rev_ev_id,
                         "revoked_at": e_ts,
                         "reason": e_rsn,
                         "revoked_by": e_by,
                         "already_revoked": True,
                         "signature": self._sign_revocation(consent_id, e_ts, e_rsn, e_by),
                     }
+                rev_ev_id = f"rev-{uuid.uuid4().hex[:10]}"
                 con.execute(
-                    "INSERT INTO consent_revocations VALUES (?, ?, ?, ?)",
-                    [consent_id, ts, reason, revoked_by],
+                    """
+                    INSERT INTO consent_revocations
+                    (consent_id, revocation_event_id, revoked_at, reason, revoked_by)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    [consent_id, rev_ev_id, ts, reason, revoked_by],
                 )
-                con.execute(
-                    "UPDATE consent_consumers SET revocation_dispatched_at = ? WHERE consent_id = ? AND revocation_dispatched_at IS NULL",
-                    [ts, consent_id],
-                )
+                consumers = con.execute(
+                    "SELECT consumer_id FROM consent_consumers WHERE consent_id = ?",
+                    [consent_id],
+                ).fetchall()
+                for (c_id_raw,) in consumers:
+                    con.execute(
+                        """
+                        INSERT INTO revocation_outbox
+                        (outbox_id, consent_id, revocation_event_id, consumer_id, status, attempt_count, next_retry_at, last_attempt_at, last_error, created_at)
+                        VALUES (?, ?, ?, ?, 'PENDING', 0, ?, NULL, NULL, ?)
+                        ON CONFLICT (consent_id, revocation_event_id, consumer_id) DO NOTHING
+                        """,
+                        [f"obx-{uuid.uuid4().hex[:10]}", consent_id, rev_ev_id, str(c_id_raw), now_epoch, ts],
+                    )
                 self._log_event(
                     con,
                     consent_id,
                     "consent_revoked",
                     revoked_by,
-                    {"reason": reason},
+                    {"revocation_event_id": rev_ev_id, "reason": reason, "queued_consumers": len(consumers)},
                 )
             event = {
                 "consent_id": consent_id,
+                "revocation_event_id": rev_ev_id,
                 "revoked_at": ts,
                 "reason": reason,
                 "revoked_by": revoked_by,
@@ -646,19 +835,173 @@ class ConsentGuard:
                 {"provider": provider, "application": application},
             )
 
-    def acknowledge_revocation(
-        self, consent_id: str, consumer_id: str, ack_id: str | None = None
+    def dispatch_revocation_outbox(
+        self,
+        delivery_fn: Callable[[dict[str, str]], bool],
+        *,
+        consent_id: str | None = None,
+        max_attempts: int = 3,
+        base_backoff_s: float = 1.0,
+        now: float | None = None,
     ) -> dict[str, object]:
-        """Record downstream consumer acknowledgement of consent revocation (VF-50)."""
+        """Deliver queued revocations with backoff & separate delivery vs acknowledgment tracking (VF-53)."""
+        now_epoch = float(now if now is not None else time.time())
+        ts = datetime.now(UTC).isoformat()
+        with self._lock, self._conn() as con:
+            sql = """
+                SELECT outbox_id, consent_id, revocation_event_id, consumer_id, attempt_count, status
+                FROM revocation_outbox
+                WHERE status IN ('PENDING', 'RETRY_SCHEDULED')
+                  AND next_retry_at <= ?
+                  AND attempt_count < ?
+            """
+            params: list[object] = [now_epoch, max_attempts]
+            if consent_id is not None:
+                sql += " AND consent_id = ?"
+                params.append(consent_id)
+            due = con.execute(sql, params).fetchall()
+
+        delivered = 0
+        rescheduled = 0
+        failed_perm = 0
+        for obx_id, cid, rev_ev_id, cons_id, attempts, _st in due:
+            payload = {
+                "outbox_id": str(obx_id),
+                "consent_id": str(cid),
+                "revocation_event_id": str(rev_ev_id),
+                "consumer_id": str(cons_id),
+            }
+            ok = False
+            err_msg: str | None = None
+            try:
+                ok = bool(delivery_fn(payload))
+                if not ok:
+                    err_msg = "delivery_fn returned False"
+            except Exception as exc:  # noqa: BLE001
+                err_msg = str(exc)
+
+            new_attempts = int(attempts) + 1
+            with self._lock, self._conn() as con:
+                if ok:
+                    con.execute(
+                        "UPDATE revocation_outbox SET status = 'DELIVERED', attempt_count = ?, last_attempt_at = ?, last_error = NULL WHERE outbox_id = ?",
+                        [new_attempts, ts, obx_id],
+                    )
+                    con.execute(
+                        "UPDATE consent_consumers SET revocation_dispatched_at = COALESCE(revocation_dispatched_at, ?) WHERE consent_id = ? AND consumer_id = ?",
+                        [ts, cid, cons_id],
+                    )
+                    delivered += 1
+                elif new_attempts >= max_attempts:
+                    con.execute(
+                        "UPDATE revocation_outbox SET status = 'FAILED', attempt_count = ?, last_attempt_at = ?, last_error = ? WHERE outbox_id = ?",
+                        [new_attempts, ts, err_msg or "max_attempts_reached", obx_id],
+                    )
+                    failed_perm += 1
+                else:
+                    delay = base_backoff_s * (2 ** (new_attempts - 1))
+                    con.execute(
+                        "UPDATE revocation_outbox SET status = 'RETRY_SCHEDULED', attempt_count = ?, next_retry_at = ?, last_attempt_at = ?, last_error = ? WHERE outbox_id = ?",
+                        [new_attempts, now_epoch + delay, ts, err_msg or "delivery_failed", obx_id],
+                    )
+                    rescheduled += 1
+        return {
+            "processed": len(due),
+            "delivered_awaiting_signed_ack": delivered,
+            "rescheduled": rescheduled,
+            "failed": failed_perm,
+        }
+
+    def acknowledge_revocation(
+        self,
+        consent_id: str,
+        consumer_id: str,
+        *,
+        authenticated_consumer_id: str,
+        revocation_event_id: str,
+        receipt_signature: str,
+        receipt_timestamp_utc: str,
+        ack_id: str | None = None,
+    ) -> dict[str, object]:
+        """Verify consumer principal + signed event-bound receipt and append immutable ack (VF-51/VF-52)."""
+        if authenticated_consumer_id != consumer_id:
+            raise PermissionError(
+                f"CONSUMER_PRINCIPAL_MISMATCH: caller '{authenticated_consumer_id}' cannot acknowledge for '{consumer_id}'."
+            )
+
         ts = datetime.now(UTC).isoformat()
         resolved_ack = ack_id or f"ack-{uuid.uuid4().hex[:10]}"
         with self._lock, self._conn() as con:
-            row = con.execute(
-                "SELECT 1 FROM consent_consumers WHERE consent_id = ? AND consumer_id = ?",
+            rev_row = con.execute(
+                "SELECT revocation_event_id FROM consent_revocations WHERE consent_id = ?",
+                [consent_id],
+            ).fetchone()
+            if rev_row is None:
+                raise ValueError(f"CONSENT_NOT_REVOKED: consent '{consent_id}' is not revoked.")
+            active_rev_id = str(rev_row[0])
+            if not active_rev_id or active_rev_id != revocation_event_id:
+                raise ValueError(
+                    f"REVOCATION_EVENT_ID_MISMATCH: expected '{active_rev_id}', got '{revocation_event_id}'."
+                )
+
+            cons_row = con.execute(
+                "SELECT provider, application FROM consent_consumers WHERE consent_id = ? AND consumer_id = ?",
                 [consent_id, consumer_id],
             ).fetchone()
-            if row is None:
+            if cons_row is None:
                 raise KeyError(f"Unknown consumer '{consumer_id}' for consent_id '{consent_id}'.")
+            provider, application = str(cons_row[0]), str(cons_row[1])
+
+            cred_row = con.execute(
+                "SELECT provider, application, encrypted_secret, active FROM consumer_credentials WHERE consumer_id = ?",
+                [consumer_id],
+            ).fetchone()
+            if cred_row is None or not bool(cred_row[3]):
+                raise PermissionError(
+                    f"INVALID_CONSUMER_ACK_RECEIPT: consumer '{consumer_id}' lacks active credentials."
+                )
+            cred_prov, cred_app, enc_secret = str(cred_row[0]), str(cred_row[1]), str(cred_row[2])
+            if cred_prov != provider or cred_app != application:
+                raise PermissionError(
+                    f"INVALID_CONSUMER_ACK_RECEIPT: credential provider/application mismatch for '{consumer_id}'."
+                )
+            consumer_secret = self._decrypt_secret(consumer_id, enc_secret)
+            expected = sign_revocation_ack_receipt(
+                consent_id=consent_id,
+                revocation_event_id=revocation_event_id,
+                consumer_id=consumer_id,
+                provider=provider,
+                application=application,
+                consumer_secret=consumer_secret,
+                timestamp_utc=receipt_timestamp_utc,
+            )["receipt_signature"]
+            if not hmac.compare_digest(expected, receipt_signature):
+                raise PermissionError("INVALID_CONSUMER_ACK_RECEIPT: HMAC signature verification failed.")
+
+            dup = con.execute(
+                "SELECT ack_id FROM revocation_acknowledgments WHERE consent_id = ? AND revocation_event_id = ? AND consumer_id = ?",
+                [consent_id, revocation_event_id, consumer_id],
+            ).fetchone()
+            if dup is not None:
+                raise ValueError(
+                    f"REVOCATION_ACK_ALREADY_RECORDED: immutable ack '{dup[0]}' already exists."
+                )
+
+            con.execute(
+                """
+                INSERT INTO revocation_acknowledgments
+                (ack_id, consent_id, revocation_event_id, consumer_id, provider, application, receipt_signature, acknowledged_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [resolved_ack, consent_id, revocation_event_id, consumer_id, provider, application, receipt_signature, ts],
+            )
+            con.execute(
+                """
+                UPDATE revocation_outbox SET status = 'ACKNOWLEDGED'
+                WHERE consent_id = ? AND revocation_event_id = ? AND consumer_id = ?
+                """,
+                [consent_id, revocation_event_id, consumer_id],
+            )
             con.execute(
                 """
                 UPDATE consent_consumers
@@ -673,9 +1016,22 @@ class ConsentGuard:
                 consent_id,
                 "revocation_acknowledged",
                 consumer_id,
-                {"ack_id": resolved_ack},
+                {
+                    "ack_id": resolved_ack,
+                    "revocation_event_id": revocation_event_id,
+                    "provider": provider,
+                    "application": application,
+                    "receipt_signature": receipt_signature,
+                },
             )
-        return {"consent_id": consent_id, "consumer_id": consumer_id, "ack_id": resolved_ack, "acknowledged_at": ts}
+        return {
+            "consent_id": consent_id,
+            "revocation_event_id": revocation_event_id,
+            "consumer_id": consumer_id,
+            "ack_id": resolved_ack,
+            "acknowledged_at": ts,
+            "receipt_verified": True,
+        }
 
     def get_consent_events(self, consent_id: str) -> list[dict[str, object]]:
         with self._lock, self._conn() as con:
@@ -696,8 +1052,20 @@ class ConsentGuard:
 
     def get_revocation_propagation_status(self, consent_id: str) -> dict[str, object]:
         with self._lock, self._conn() as con:
+            rev_row = con.execute(
+                "SELECT revocation_event_id FROM consent_revocations WHERE consent_id = ?",
+                [consent_id],
+            ).fetchone()
             rows = con.execute(
                 "SELECT consumer_id, provider, application, revocation_dispatched_at, revocation_ack_at, revocation_ack_id FROM consent_consumers WHERE consent_id = ?",
+                [consent_id],
+            ).fetchall()
+            outbox_rows = con.execute(
+                "SELECT outbox_id, revocation_event_id, consumer_id, status, attempt_count, next_retry_at, last_attempt_at, last_error FROM revocation_outbox WHERE consent_id = ?",
+                [consent_id],
+            ).fetchall()
+            ack_rows = con.execute(
+                "SELECT ack_id, revocation_event_id, consumer_id, provider, application, receipt_signature, acknowledged_at FROM revocation_acknowledgments WHERE consent_id = ?",
                 [consent_id],
             ).fetchall()
         consumers = [
@@ -711,13 +1079,47 @@ class ConsentGuard:
             }
             for r in rows
         ]
-        ack_cnt = sum(1 for c in consumers if c["acknowledged_at"] is not None)
-        pending = [c["consumer_id"] for c in consumers if c["acknowledged_at"] is None]
+        outbox_entries = [
+            {
+                "outbox_id": str(r[0]),
+                "revocation_event_id": str(r[1]),
+                "consumer_id": str(r[2]),
+                "status": str(r[3]),
+                "attempt_count": int(r[4]),
+                "next_retry_at": float(r[5]),
+                "last_attempt_at": str(r[6]) if r[6] is not None else None,
+                "last_error": str(r[7]) if r[7] is not None else None,
+            }
+            for r in outbox_rows
+        ]
+        ack_receipts = [
+            {
+                "ack_id": str(r[0]),
+                "revocation_event_id": str(r[1]),
+                "consumer_id": str(r[2]),
+                "provider": str(r[3]),
+                "application": str(r[4]),
+                "receipt_signature": str(r[5]),
+                "acknowledged_at": str(r[6]),
+            }
+            for r in ack_rows
+        ]
+        acked_ids = {a["consumer_id"] for a in ack_receipts}
+        pending = [c["consumer_id"] for c in consumers if c["consumer_id"] not in acked_ids]
         return {
+            "revocation_event_id": str(rev_row[0]) if rev_row is not None else None,
             "total_consumers": len(consumers),
-            "acknowledged_count": ack_cnt,
+            "acknowledged_count": len(ack_receipts),
             "pending_consumers": pending,
+            "pending_acknowledgment_consumers": pending,
+            "alert_pending_revocation": bool(rev_row is not None and len(pending) > 0),
             "consumers": consumers,
+            "outbox_entries": outbox_entries,
+            "acknowledged_receipts": ack_receipts,
+            "delivery_vs_ack_note": (
+                "Outbox dispatch/delivery timestamps track transmission attempts only; "
+                "provider revocation is verified only by append-only consumer-signed receipts in acknowledged_receipts."
+            ),
         }
 
     def is_revoked(self, consent_id: str) -> bool:
@@ -730,35 +1132,59 @@ class ConsentGuard:
     def export_consent_evidence(
         self, consent_id: str, record: SignedConsentRecord | None = None
     ) -> dict[str, object]:
-        """Export a signed compliance & biometric erasure audit bundle for GDPR/DPDP audits."""
+        """Export signed GDPR/DPDP compliance, verified revocation & accurate biometric erasure evidence (VF-51..55)."""
         with self._lock, self._conn() as con:
             usage_row = con.execute(
                 "SELECT generations_used FROM consent_usage WHERE consent_id = ?", [consent_id]
             ).fetchone()
             rev_row = con.execute(
-                "SELECT revoked_at, reason, revoked_by FROM consent_revocations WHERE consent_id = ?",
+                "SELECT revocation_event_id, revoked_at, reason, revoked_by FROM consent_revocations WHERE consent_id = ?",
                 [consent_id],
             ).fetchone()
             vp_row = con.execute(
                 "SELECT voice_id, owner_id, voiceprint_sha256, expires_at FROM consent_voiceprints WHERE consent_id = ?",
                 [consent_id],
             ).fetchone()
+            erasure_rows = con.execute(
+                "SELECT erasure_id, erasure_type, erased_data_classes_json, actor, timestamp_utc, notes FROM biometric_erasure_log WHERE consent_id = ? ORDER BY timestamp_utc ASC",
+                [consent_id],
+            ).fetchall()
             listener_count = len(self._revocation_listeners)
 
         generations_used = int(usage_row[0]) if usage_row else 0
         revoked = rev_row is not None
         rev_details = (
             {
-                "revoked_at": str(rev_row[0]),
-                "reason": str(rev_row[1]),
-                "revoked_by": str(rev_row[2]),
+                "revocation_event_id": str(rev_row[0]),
+                "revoked_at": str(rev_row[1]),
+                "reason": str(rev_row[2]),
+                "revoked_by": str(rev_row[3]),
             }
             if rev_row is not None
             else None
         )
+        erasure_records = [
+            {
+                "erasure_id": str(r[0]),
+                "erasure_type": str(r[1]),
+                "erased_data_classes": json.loads(str(r[2])),
+                "actor": str(r[3]),
+                "timestamp_utc": str(r[4]),
+                "notes": str(r[5]),
+            }
+            for r in erasure_rows
+        ]
         biometric_enrolled = vp_row is not None
-        biometric_erased = (not biometric_enrolled) and (
-            rev_details is not None and rev_details["reason"] == "biometric_data_deleted"
+        if biometric_enrolled:
+            lifecycle_state = "active_encrypted"
+        elif erasure_records:
+            lifecycle_state = str(erasure_records[-1]["erasure_type"])
+        else:
+            lifecycle_state = "never_enrolled_or_unrecorded"
+        biometric_erased = (not biometric_enrolled) and any(
+            rec["erasure_type"] in {"explicitly_deleted", "expired_purged", "cryptographically_erased"}
+            and "encrypted_voiceprint_embedding" in rec["erased_data_classes"]
+            for rec in erasure_records
         )
         vp_sha = (
             str(vp_row[2])
@@ -767,7 +1193,7 @@ class ConsentGuard:
         )
         exported_at = datetime.now(UTC).isoformat()
         bundle_body = {
-            "schema_version": "vf-consent-audit-v1",
+            "schema_version": "vf-consent-audit-v2",
             "consent_id": consent_id,
             "voice_id": str(vp_row[0]) if vp_row is not None else (record.voice_id if record else None),
             "owner_id": str(vp_row[1]) if vp_row is not None else (record.owner_id if record else None),
@@ -776,6 +1202,13 @@ class ConsentGuard:
             "revocation_details": rev_details,
             "biometric_enrolled": biometric_enrolled,
             "biometric_erased": biometric_erased,
+            "biometric_lifecycle_state": lifecycle_state,
+            "erasure_audit_records": erasure_records,
+            "retained_for_audit_classes": ["consent_events", "revocation_acknowledgments", "voiceprint_sha256_hash"],
+            "backup_and_external_copy_disclaimer": (
+                "Local DB erasure removes active AES-256-GCM voiceprints; external backups or prior third-party "
+                "downstream caches are outside database erasure scope unless cryptographic key destruction is performed."
+            ),
             "voiceprint_sha256": vp_sha,
             "identity_assurance_level": record.identity_assurance_level if record else "unknown",
             "anti_spoof_checked": record.anti_spoof_checked if record else False,
@@ -791,17 +1224,18 @@ class ConsentGuard:
     def export_revocation_list(self) -> list[dict[str, str]]:
         with self._lock, self._conn() as con:
             rows = con.execute(
-                "SELECT consent_id, revoked_at, reason, revoked_by FROM consent_revocations ORDER BY revoked_at DESC"
+                "SELECT consent_id, revocation_event_id, revoked_at, reason, revoked_by FROM consent_revocations ORDER BY revoked_at DESC"
             ).fetchall()
         return [
             {
                 "consent_id": str(cid),
+                "revocation_event_id": str(rev_ev),
                 "revoked_at": str(ts),
                 "reason": str(rsn),
                 "revoked_by": str(rby),
                 "signature": self._sign_revocation(str(cid), str(ts), str(rsn), str(rby)),
             }
-            for cid, ts, rsn, rby in rows
+            for cid, rev_ev, ts, rsn, rby in rows
         ]
 
     def sync_revocation_list(self, entries: list[dict[str, str]], verify_signatures: bool = True) -> int:
@@ -812,13 +1246,17 @@ class ConsentGuard:
                 ts = item["revoked_at"]
                 rsn = item["reason"]
                 rby = item.get("revoked_by", "peer")
+                rev_ev = item.get("revocation_event_id", f"rev-sync-{uuid.uuid4().hex[:8]}")
                 if verify_signatures:
                     expected = self._sign_revocation(cid, ts, rsn, rby)
                     if not hmac.compare_digest(expected, item.get("signature", "")):
                         continue
                 exists = con.execute("SELECT 1 FROM consent_revocations WHERE consent_id = ?", [cid]).fetchone()
                 if exists is None:
-                    con.execute("INSERT INTO consent_revocations VALUES (?, ?, ?, ?)", [cid, ts, rsn, rby])
+                    con.execute(
+                        "INSERT INTO consent_revocations (consent_id, revocation_event_id, revoked_at, reason, revoked_by) VALUES (?, ?, ?, ?, ?)",
+                        [cid, rev_ev, ts, rsn, rby],
+                    )
                     applied += 1
         return applied
 

@@ -134,6 +134,9 @@ class RevokeReq(BaseModel):
 class AckRevocationReq(BaseModel):
     consent_id: str = Field(..., min_length=1, max_length=64)
     consumer_id: str = Field(..., min_length=1, max_length=64)
+    revocation_event_id: str = Field(..., min_length=1, max_length=64)
+    receipt_signature: str = Field(..., min_length=16, max_length=256)
+    receipt_timestamp_utc: str = Field(..., min_length=10, max_length=64)
     ack_id: str | None = Field(default=None, max_length=64)
 
 
@@ -183,6 +186,7 @@ def _register_exception_handlers(app: FastAPI) -> None:
 def create_app(
     api_token: str | None = None,
     identities: dict[str, tuple[str, set[str]]] | None = None,
+    consumer_identities: dict[str, tuple[str, str, str, str]] | None = None,
     production_mode: bool = False,
     db_path: str | Path = ":memory:",
     rate_limit_per_min: int = 60,
@@ -190,7 +194,7 @@ def create_app(
     signer_registry: TrustedSignerRegistry | None = None,
     consent_transcriber: Callable[[np.ndarray, int], str] | None = None,
 ) -> FastAPI:
-    """Create the hardened PRODUCTION VoiceForensics v5.0 API (TrustedSignerRegistry + server-verified audio consent)."""
+    """Create the hardened PRODUCTION VoiceForensics v5.4 API (verifiable consumer acks + outbox)."""
     is_prod = production_mode or (os.environ.get("VOICEFORENSICS_ENV", "").lower() == "production")
     env_tok = os.environ.get("VOICEFORENSICS_API_TOKEN")
     if is_prod:
@@ -205,7 +209,7 @@ def create_app(
         if missing:
             raise RuntimeError(f"Production mode startup blocked — missing persisted config: {', '.join(missing)}")
 
-    app = FastAPI(title="VoiceForensics & ProvenanceLab Production API", version="5.3.0")
+    app = FastAPI(title="VoiceForensics & ProvenanceLab Production API", version="5.4.0")
     _register_exception_handlers(app)
 
     resolved_token = api_token or env_tok or secrets.token_urlsafe(24)
@@ -230,6 +234,13 @@ def create_app(
     sanitizer = TTSOutputSanitizer()
     silence_guard = SilenceHallucinationGuard()
     consent_guard = ConsentGuard(db_path=db_path)
+    consumer_auth_map: dict[str, str] = {}
+    if consumer_identities:
+        for cons_id, (bearer_tok, hmac_sec, prov, app_name) in consumer_identities.items():
+            consumer_auth_map[cons_id] = bearer_tok
+            consent_guard.register_consumer_credential(
+                cons_id, provider=prov, application=app_name, consumer_secret=hmac_sec
+            )
     limiter = RateLimiter(max_requests=rate_limit_per_min, window_seconds=60.0, trust_proxy=trust_proxy)
 
     def require_permission(perm: str, route_tag: str):
@@ -251,6 +262,29 @@ def create_app(
 
         return _dep
 
+    def require_consumer_principal(route_tag: str):
+        def _dep(
+            request: Request,
+            x_consumer_token: str | None = Header(default=None),
+            x_api_token: str | None = Header(default=None),
+        ) -> str:
+            tok = x_consumer_token or x_api_token
+            if not tok:
+                raise HTTPException(status_code=401, detail="Unauthorized: consumer bearer token required.")
+            for cons_id, expected_tok in consumer_auth_map.items():
+                if hmac.compare_digest(tok, expected_tok):
+                    limiter.check(f"{route_tag}:{limiter.resolve_key(request, caller_id=cons_id)}")
+                    return cons_id
+            for cid, (expected_tok, _perms) in auth_map.items():
+                if hmac.compare_digest(tok, expected_tok):
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"Forbidden: caller '{cid}' is not an authenticated downstream consumer principal.",
+                    )
+            raise HTTPException(status_code=401, detail="Unauthorized: invalid consumer credentials.")
+
+        return _dep
+
     async def _read_bounded(upload: UploadFile) -> bytes:
         data = await upload.read(MAX_UPLOAD_BYTES + 1)
         if len(data) > MAX_UPLOAD_BYTES:
@@ -259,7 +293,7 @@ def create_app(
 
     @app.get("/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "service": "voiceforensics", "version": "5.3.0"}
+        return {"status": "ok", "service": "voiceforensics", "version": "5.4.0"}
 
     @app.post("/api/forensics/analyze")
     async def analyze_upload(
@@ -449,12 +483,26 @@ def create_app(
     @app.post("/api/consent/acknowledge-revocation")
     def consent_acknowledge_revocation(
         req: AckRevocationReq,
-        _caller: str = Depends(require_permission("consent_authorize", "consent_ack_rev")),
+        auth_consumer_id: str = Depends(require_consumer_principal("consent_ack_rev")),
     ) -> dict[str, object]:
         try:
-            return consent_guard.acknowledge_revocation(req.consent_id, req.consumer_id, ack_id=req.ack_id)
+            return consent_guard.acknowledge_revocation(
+                req.consent_id,
+                req.consumer_id,
+                authenticated_consumer_id=auth_consumer_id,
+                revocation_event_id=req.revocation_event_id,
+                receipt_signature=req.receipt_signature,
+                receipt_timestamp_utc=req.receipt_timestamp_utc,
+                ack_id=req.ack_id,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            msg = str(exc)
+            code = 409 if "REVOCATION_ACK_ALREADY_RECORDED" in msg else 400
+            raise HTTPException(status_code=code, detail=msg) from exc
 
     @app.get("/api/consent/{consent_id}/evidence")
     def consent_export_evidence(
@@ -485,7 +533,7 @@ def create_app(
 
 def create_sim_app() -> FastAPI:
     """Isolated Simulation & Demo FastAPI App for VoiceForensics (never mounted in production)."""
-    sim = FastAPI(title="VoiceForensics Simulation Sandbox API", version="5.3.0")
+    sim = FastAPI(title="VoiceForensics Simulation Sandbox API", version="5.4.0")
     _register_exception_handlers(sim)
     analyzer = VoiceForensicAnalyzer()
     launder_lab = ProvenanceLaunderingLab()
@@ -499,7 +547,7 @@ def create_sim_app() -> FastAPI:
 
     @sim.get("/health")
     def sim_health() -> dict[str, str]:
-        return {"status": "ok", "service": "voiceforensics-sim", "version": "5.3.0"}
+        return {"status": "ok", "service": "voiceforensics-sim", "version": "5.4.0"}
 
     @sim.post("/api/sim/forensics/demo")
     def sim_forensics_demo(mode: str = "spliced_hybrid") -> dict[str, object]:

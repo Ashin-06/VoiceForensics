@@ -31,6 +31,12 @@ from voiceforensics.output_security.tts_sanitizer import (
     TTSOutputSanitizer,
     TTSSecurityGateway,
 )
+from voiceforensics.provenance.cascade_lab import (
+    CascadeStageOutcome,
+    CascadeStageSpec,
+    CascadeSurvivalReport,
+    ProvenanceCascadeBench,
+)
 from voiceforensics.provenance.laundering import ProvenanceLaunderingLab
 from voiceforensics.provenance.timeline import (
     EvidenceTrustStatus,
@@ -44,12 +50,16 @@ from voiceforensics.provenance.watermark import (
     SpreadSpectrumWatermarker,
     WatermarkKeyRing,
 )
+from voiceforensics.provenance.workbench import export_interactive_workbench_html
 from voiceforensics.sidechannel.traffic_lab import TrafficSideChannelLab
 from voiceforensics.silence_exploit.silence_guard import SilenceHallucinationGuard
 
-__version__ = "5.4.0"
+__version__ = "5.5.0"
 
 __all__ = [
+    "CascadeStageOutcome",
+    "CascadeStageSpec",
+    "CascadeSurvivalReport",
     "CloneRequest",
     "ConsentDecision",
     "ConsentGuard",
@@ -61,6 +71,7 @@ __all__ = [
     "ForensicEvidenceReport",
     "ManifestValidationReport",
     "ManipulationTimelineEvent",
+    "ProvenanceCascadeBench",
     "ProvenanceLaunderingLab",
     "ProvenanceStageNode",
     "SignedConsentRecord",
@@ -80,6 +91,7 @@ __all__ = [
     "create_app",
     "create_sim_app",
     "export_case_report_html",
+    "export_interactive_workbench_html",
     "sign_revocation_ack_receipt",
     "validate_external_manifest",
     "verify_chain_with_public_key",

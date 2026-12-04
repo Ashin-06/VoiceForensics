@@ -198,7 +198,7 @@ def test_all_non_health_routes_require_auth_and_server_transcribed_consent_vf36_
         consent_transcriber=lambda _a, _sr: spoken_holder["text"],
     )
     client = TestClient(app)
-    assert client.get("/health").json() == {"status": "ok", "service": "voiceforensics", "version": "5.4.0"}
+    assert client.get("/health").json() == {"status": "ok", "service": "voiceforensics", "version": "5.5.0"}
 
     for route in app.routes:
         if isinstance(route, APIRoute) and route.path.startswith("/api/"):
@@ -243,7 +243,7 @@ def test_all_non_health_routes_require_auth_and_server_transcribed_consent_vf36_
     assert rec_r.status_code == 200
     cid = json.loads(rec_r.text)["consent_id"]
     assert client.delete(f"/api/consent/{cid}/biometric", headers=hdr).json()["biometric_deleted"] is True
-    assert TestClient(create_sim_app()).get("/health").json()["version"] == "5.4.0"
+    assert TestClient(create_sim_app()).get("/health").json()["version"] == "5.5.0"
 
 
 def test_top_level_exports_investigator_html_and_consent_evidence(tmp_path) -> None:
@@ -258,7 +258,7 @@ def test_top_level_exports_investigator_html_and_consent_evidence(tmp_path) -> N
     )
     from voiceforensics.cli import app as cli_app
 
-    assert voiceforensics.__version__ == "5.4.0"
+    assert voiceforensics.__version__ == "5.5.0"
     sr = 16000
     spliced, _ = splice_audio(
         generate_natural_like_speech(2.0, sr, seed=5),
@@ -746,3 +746,36 @@ def test_v54_verifiable_revocation_network_outbox_strict_eval_and_expiry_erasure
         assert "external backups" in ev_exp["backup_and_external_copy_disclaimer"]
     finally:
         exp_guard.close()
+
+
+def test_v55_provenance_cascade_lab_and_interactive_workbench(tmp_path) -> None:
+    import voiceforensics
+    from voiceforensics.audio_io import generate_synthetic_like_speech
+
+    sr = 16000
+    syn = generate_synthetic_like_speech(2.4, sr=sr, seed=17)
+
+    # ProvenanceCascadeBench: cumulative DSP transforms track watermark/rhythm/forensic breakdown
+    cascade_rep = voiceforensics.ProvenanceCascadeBench().run_cascade(
+        syn, sr=sr, content_id="vf55-cascade", expected_synthetic=True
+    )
+    assert cascade_rep.total_stages == 6 and len(cascade_rep.stages) == 6
+    assert cascade_rep.simulation_scope == "dsp_acoustic_cascade"
+
+    # Interactive Case Workbench HTML + SHA-256 manifest
+    inv_rep = voiceforensics.VoiceInvestigator().investigate(syn, sr=sr, source_label="case_alice@example.com.wav")
+    wb_path = voiceforensics.export_interactive_workbench_html(
+        inv_rep,
+        tmp_path / "case_workbench.html",
+        cascade_report=cascade_rep,
+        vsif_incident={"schema_version": "vsif-1.0", "recording_sha256": inv_rep.original_file_sha256},
+        redact_pii=True,
+        exported_by="vf55-test",
+    )
+    html_txt = wb_path.read_text(encoding="utf-8")
+    assert "Interactive Forensic Case Workbench" in html_txt
+    assert "Multi-Stage Laundering Cascade Survival Curve" in html_txt
+    assert "vsif-1.0" in html_txt
+    assert "alice@example.com" not in html_txt
+    manifest = json.loads(wb_path.with_suffix(".workbench.manifest.json").read_text(encoding="utf-8"))
+    assert manifest["schema_version"] == "vf-workbench-export-v1"

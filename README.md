@@ -1,14 +1,19 @@
-# VoiceForensics & ProvenanceLab (v5.4)
+# VoiceForensics & ProvenanceLab (v5.5)
 
 [![CI](https://github.com/Ashin-06/VoiceForensics/actions/workflows/ci.yml/badge.svg)](https://github.com/Ashin-06/VoiceForensics/actions/workflows/ci.yml)
 ![Python 3.11-3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-**Verifiable Consumer Revocation Network (`VF-51`–`VF-53`), Strict Leakage-Free External Evaluation (`VF-54`), Accurate Biometric Erasure Logs (`VF-55`), and Redacted Case Dossiers.**
+**Multi-Stage Provenance Laundering Cascade Lab (`ProvenanceCascadeBench`), Interactive Case Workbench (`export_interactive_workbench_html`), Verifiable Consumer Revocation Network (`VF-51`–`VF-53`), Strict Leakage-Free Evaluation (`VF-54`), and Accurate Biometric Erasure Logs (`VF-55`).**
 
 > **Research & Legal Disclaimer:** Default deepfake detectors are calibrated on locally synthesized acoustic priors and have **not** yet been evaluated on ASVspoof 5 or In-the-Wild commercial deepfake corpora. `ExternalDatasetEvaluator` strictly rejects duplicate audio and cross-partition speaker leakage by default, evaluates non-abstained samples only, and keeps `external_benchmark_certified=False` unless independently audited.
 
 ---
+
+## v5.5 Cascade Provenance & Interactive Workbench Upgrades
+
+- **Multi-Stage Laundering Cascade Lab (`ProvenanceCascadeBench`)**: Evaluates cumulative real DSP/channel transforms (`g711_8khz` -> `dynamic_compress` -> `room_reverb` -> `noise_snr` -> `pitch_shift` -> `speed_warp`) and pinpoints the exact breakdown stages (`watermark_break_stage`, `forensic_evasion_stage`, `abstention_triggered_stage`).
+- **Interactive Forensic Case Workbench (`export_interactive_workbench_html`)**: Exports a CSP-hardened self-contained HTML investigator workbench combining SVG timelines, interactive evidence-kind filtering (`cryptographic_fact` vs `algorithmic_estimate`), consent revocation outbox receipts, cascade survival curves, and linked `vsif-1.0` incidents.
 
 ## v5.4 Security, Trust & Validation Upgrades
 

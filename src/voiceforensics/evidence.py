@@ -33,7 +33,7 @@ def _resolve_tool_version() -> str:
     try:
         return importlib.metadata.version("voiceforensics")
     except importlib.metadata.PackageNotFoundError:
-        return "5.0.0"
+        return "5.1.0"
 
 
 def _compute_event_hash(

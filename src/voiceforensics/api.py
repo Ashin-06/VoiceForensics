@@ -190,7 +190,7 @@ def create_app(
         if missing:
             raise RuntimeError(f"Production mode startup blocked — missing persisted config: {', '.join(missing)}")
 
-    app = FastAPI(title="VoiceForensics & ProvenanceLab Production API", version="5.0.0")
+    app = FastAPI(title="VoiceForensics & ProvenanceLab Production API", version="5.1.0")
     _register_exception_handlers(app)
 
     resolved_token = api_token or env_tok or secrets.token_urlsafe(24)
@@ -240,7 +240,7 @@ def create_app(
 
     @app.get("/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "service": "voiceforensics", "version": "5.0.0"}
+        return {"status": "ok", "service": "voiceforensics", "version": "5.1.0"}
 
     @app.post("/api/forensics/analyze")
     async def analyze_upload(
@@ -405,7 +405,7 @@ def create_app(
 
 def create_sim_app() -> FastAPI:
     """Isolated Simulation & Demo FastAPI App for VoiceForensics (never mounted in production)."""
-    sim = FastAPI(title="VoiceForensics Simulation Sandbox API", version="5.0.0")
+    sim = FastAPI(title="VoiceForensics Simulation Sandbox API", version="5.1.0")
     _register_exception_handlers(sim)
     analyzer = VoiceForensicAnalyzer()
     launder_lab = ProvenanceLaunderingLab()
@@ -419,7 +419,7 @@ def create_sim_app() -> FastAPI:
 
     @sim.get("/health")
     def sim_health() -> dict[str, str]:
-        return {"status": "ok", "service": "voiceforensics-sim", "version": "5.0.0"}
+        return {"status": "ok", "service": "voiceforensics-sim", "version": "5.1.0"}
 
     @sim.post("/api/sim/forensics/demo")
     def sim_forensics_demo(mode: str = "spliced_hybrid") -> dict[str, object]:

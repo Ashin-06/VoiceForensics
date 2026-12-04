@@ -15,6 +15,10 @@ from voiceforensics.consent.consent_guard import ConsentGuard
 from voiceforensics.forensics.analyzer import VoiceForensicAnalyzer
 from voiceforensics.output_security.tts_sanitizer import TTSOutputSanitizer
 from voiceforensics.provenance.laundering import ProvenanceLaunderingLab
+from voiceforensics.provenance.timeline import (
+    VoiceInvestigator,
+    export_case_report_html,
+)
 from voiceforensics.sidechannel.traffic_lab import TrafficSideChannelLab
 from voiceforensics.silence_exploit.silence_guard import (
     SilenceHallucinationGuard,
@@ -34,6 +38,39 @@ def analyze(audio_path: Path = typer.Argument(..., help="WAV/MP3/OGG file to ana
     audio, sr = load_audio(audio_path, target_sr=16000)
     report = VoiceForensicAnalyzer().analyze(audio, sr)
     console.print_json(report.model_dump_json(indent=2))
+
+
+@app.command()
+def investigate(
+    audio_path: Path = typer.Argument(..., help="Audio file to investigate"),
+    html_out: Path | None = typer.Option(None, "--html", help="Write self-contained HTML case dossier"),
+    json_out: Path | None = typer.Option(None, "--json-out", help="Write JSON investigation report"),
+    transcript: str | None = typer.Option(None, "--transcript", help="Optional transcript to check silence-exploit risk"),
+) -> None:
+    """Run end-to-end provenance & manipulation investigation and optionally export HTML dossier."""
+    raw_bytes = audio_path.read_bytes()
+    audio, sr = load_audio(raw_bytes, target_sr=16000)
+    rep = VoiceInvestigator().investigate(
+        audio,
+        sr,
+        source_label=audio_path.name,
+        original_bytes=raw_bytes,
+        transcript_hint=transcript,
+    )
+    table = Table(title=f"VoiceForensics Dossier {rep.investigation_id} ({rep.overall_verdict})")
+    table.add_column("Stage")
+    table.add_column("Status")
+    table.add_column("Summary")
+    for node in rep.provenance_graph:
+        table.add_row(node.stage, node.status, node.summary)
+    console.print(table)
+    if html_out is not None:
+        written = export_case_report_html(rep, html_out)
+        console.print(f"[green]HTML dossier written to {written}[/green]")
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(rep.model_dump_json(indent=2), encoding="utf-8")
+        console.print(f"[green]JSON dossier written to {json_out}[/green]")
 
 
 @app.command("launder-bench")

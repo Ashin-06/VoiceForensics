@@ -1,3 +1,69 @@
-"""VoiceForensics & ProvenanceLab: Speech Forensics, Watermark Laundering, Output Sanitization & Silence Guard."""
+"""VoiceForensics & ProvenanceLab: Deepfake, Laundering, Consent & TTS Security Suite."""
 
-__version__ = "0.1.0"
+from voiceforensics.api import create_app, create_sim_app
+from voiceforensics.consent.consent_guard import ConsentGuard
+from voiceforensics.evidence import (
+    TrustedSignerRegistry,
+    VoiceEvidencePackager,
+    verify_chain_with_public_key,
+    verify_self_signed_integrity_only,
+)
+from voiceforensics.forensics.analyzer import VoiceForensicAnalyzer
+from voiceforensics.models import (
+    CloneRequest,
+    ConsentDecision,
+    EvidenceVerificationResult,
+    ForensicEvidenceReport,
+    SignedConsentRecord,
+    VoiceEvidenceChain,
+)
+from voiceforensics.output_security.tts_sanitizer import (
+    TTSOutputSanitizer,
+    TTSSecurityGateway,
+)
+from voiceforensics.provenance.laundering import ProvenanceLaunderingLab
+from voiceforensics.provenance.timeline import (
+    ManipulationTimelineEvent,
+    ProvenanceStageNode,
+    VoiceInvestigationReport,
+    VoiceInvestigator,
+    export_case_report_html,
+)
+from voiceforensics.provenance.watermark import (
+    SpreadSpectrumWatermarker,
+    WatermarkKeyRing,
+)
+from voiceforensics.sidechannel.traffic_lab import TrafficSideChannelLab
+from voiceforensics.silence_exploit.silence_guard import SilenceHallucinationGuard
+
+__version__ = "5.1.0"
+
+__all__ = [
+    "CloneRequest",
+    "ConsentDecision",
+    "ConsentGuard",
+    "EvidenceVerificationResult",
+    "ForensicEvidenceReport",
+    "ManipulationTimelineEvent",
+    "ProvenanceLaunderingLab",
+    "ProvenanceStageNode",
+    "SignedConsentRecord",
+    "SilenceHallucinationGuard",
+    "SpreadSpectrumWatermarker",
+    "TTSOutputSanitizer",
+    "TTSSecurityGateway",
+    "TrafficSideChannelLab",
+    "TrustedSignerRegistry",
+    "VoiceEvidenceChain",
+    "VoiceEvidencePackager",
+    "VoiceForensicAnalyzer",
+    "VoiceInvestigationReport",
+    "VoiceInvestigator",
+    "WatermarkKeyRing",
+    "__version__",
+    "create_app",
+    "create_sim_app",
+    "export_case_report_html",
+    "verify_chain_with_public_key",
+    "verify_self_signed_integrity_only",
+]

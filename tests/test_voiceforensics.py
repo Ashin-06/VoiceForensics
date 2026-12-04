@@ -198,7 +198,7 @@ def test_all_non_health_routes_require_auth_and_server_transcribed_consent_vf36_
         consent_transcriber=lambda _a, _sr: spoken_holder["text"],
     )
     client = TestClient(app)
-    assert client.get("/health").json() == {"status": "ok", "service": "voiceforensics", "version": "5.0.0"}
+    assert client.get("/health").json() == {"status": "ok", "service": "voiceforensics", "version": "5.1.0"}
 
     for route in app.routes:
         if isinstance(route, APIRoute) and route.path.startswith("/api/"):
@@ -243,4 +243,80 @@ def test_all_non_health_routes_require_auth_and_server_transcribed_consent_vf36_
     assert rec_r.status_code == 200
     cid = json.loads(rec_r.text)["consent_id"]
     assert client.delete(f"/api/consent/{cid}/biometric", headers=hdr).json()["biometric_deleted"] is True
-    assert TestClient(create_sim_app()).get("/health").json()["version"] == "5.0.0"
+    assert TestClient(create_sim_app()).get("/health").json()["version"] == "5.1.0"
+
+
+def test_top_level_exports_investigator_html_and_consent_evidence(tmp_path) -> None:
+    import soundfile as sf
+    from typer.testing import CliRunner
+
+    import voiceforensics
+    from voiceforensics.audio_io import (
+        generate_natural_like_speech,
+        generate_synthetic_like_speech,
+        splice_audio,
+    )
+    from voiceforensics.cli import app as cli_app
+
+    assert voiceforensics.__version__ == "5.1.0"
+    sr = 16000
+    spliced, _ = splice_audio(
+        generate_natural_like_speech(2.0, sr, seed=5),
+        generate_synthetic_like_speech(1.5, sr, seed=8),
+        insert_at_s=1.2,
+        sr=sr,
+    )
+    registry = voiceforensics.TrustedSignerRegistry()
+    inv = voiceforensics.VoiceInvestigator(signer_registry=registry)
+    registry.register_signer(
+        signer_id=inv.analyzer.packager.signer_id,
+        organization="Test Forensics Lab",
+        public_key_pem=inv.analyzer.packager.public_key_pem,
+    )
+    rep = inv.investigate(
+        spliced,
+        sr,
+        source_label='probe_<script>alert("xss")</script>.wav',
+        original_bytes=b"RAW-BYTES",
+    )
+    assert rep.signer_trusted is True
+    assert len(rep.provenance_graph) >= 4
+    assert rep.overall_verdict in {
+        "AUTHENTIC_LIKELY",
+        "SYNTHETIC_SUSPECTED",
+        "PARTIAL_SPLICE_DETECTED",
+        "INCONCLUSIVE_ABSTAIN",
+        "SILENCE_EXPLOIT_SUSPECTED",
+    }
+
+    html_path = voiceforensics.export_case_report_html(rep, tmp_path / "case_report.html")
+    content = html_path.read_text(encoding="utf-8")
+    assert "<svg " in content
+    assert "<script>alert" not in content
+    assert "&lt;script&gt;alert" in content
+    assert "EXPERIMENTAL RESEARCH OUTPUT" in content
+
+    # ConsentGuard export_consent_evidence before & after biometric deletion
+    guard = voiceforensics.ConsentGuard()
+    try:
+        sp = generate_natural_like_speech(2.0, sr, seed=12)
+        rec = guard.issue_consent("v-exp-1", "Alice", sp, sr=sr)
+        bundle_before = guard.export_consent_evidence(rec.consent_id, record=rec)
+        assert bundle_before["biometric_enrolled"] is True
+        assert bundle_before["biometric_erased"] is False
+        assert bundle_before["bundle_hmac_sha256"]
+
+        assert guard.delete_biometric_data(rec.consent_id, deleted_by="alice") is True
+        bundle_after = guard.export_consent_evidence(rec.consent_id, record=rec)
+        assert bundle_after["biometric_enrolled"] is False
+        assert bundle_after["biometric_erased"] is True
+        assert bundle_after["revoked"] is True
+    finally:
+        guard.close()
+
+    # CLI investigate --html
+    wav_path = tmp_path / "sample.wav"
+    sf.write(wav_path, spliced, sr)
+    cli_html = tmp_path / "cli_dossier.html"
+    res = CliRunner().invoke(cli_app, ["investigate", str(wav_path), "--html", str(cli_html)])
+    assert res.exit_code == 0 and cli_html.exists()

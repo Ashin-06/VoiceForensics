@@ -489,8 +489,67 @@ class ConsentGuard:
 
     def is_revoked(self, consent_id: str) -> bool:
         with self._lock, self._conn() as con:
-            row = con.execute("SELECT 1 FROM consent_revocations WHERE consent_id = ?", [consent_id]).fetchone()
-        return row is not None
+            row = con.execute(
+                "SELECT COUNT(*) FROM consent_revocations WHERE consent_id = ?", [consent_id]
+            ).fetchone()
+        return bool(row and int(row[0]) > 0)
+
+    def export_consent_evidence(
+        self, consent_id: str, record: SignedConsentRecord | None = None
+    ) -> dict[str, object]:
+        """Export a signed compliance & biometric erasure audit bundle for GDPR/DPDP audits."""
+        with self._lock, self._conn() as con:
+            usage_row = con.execute(
+                "SELECT generations_used FROM consent_usage WHERE consent_id = ?", [consent_id]
+            ).fetchone()
+            rev_row = con.execute(
+                "SELECT revoked_at, reason, revoked_by FROM consent_revocations WHERE consent_id = ?",
+                [consent_id],
+            ).fetchone()
+            vp_row = con.execute(
+                "SELECT voice_id, owner_id, voiceprint_sha256, expires_at FROM consent_voiceprints WHERE consent_id = ?",
+                [consent_id],
+            ).fetchone()
+            listener_count = len(self._revocation_listeners)
+
+        generations_used = int(usage_row[0]) if usage_row else 0
+        revoked = rev_row is not None
+        rev_details = (
+            {
+                "revoked_at": str(rev_row[0]),
+                "reason": str(rev_row[1]),
+                "revoked_by": str(rev_row[2]),
+            }
+            if rev_row is not None
+            else None
+        )
+        biometric_enrolled = vp_row is not None
+        biometric_erased = (not biometric_enrolled) and (
+            rev_details is not None and rev_details["reason"] == "biometric_data_deleted"
+        )
+        vp_sha = (
+            str(vp_row[2])
+            if vp_row is not None
+            else (record.voiceprint_sha256 if record is not None else None)
+        )
+        exported_at = datetime.now(UTC).isoformat()
+        bundle_body = {
+            "schema_version": "vf-consent-audit-v1",
+            "consent_id": consent_id,
+            "voice_id": str(vp_row[0]) if vp_row is not None else (record.voice_id if record else None),
+            "owner_id": str(vp_row[1]) if vp_row is not None else (record.owner_id if record else None),
+            "generations_used": generations_used,
+            "revoked": revoked,
+            "revocation_details": rev_details,
+            "biometric_enrolled": biometric_enrolled,
+            "biometric_erased": biometric_erased,
+            "voiceprint_sha256": vp_sha,
+            "revocation_listener_count": listener_count,
+            "exported_at_utc": exported_at,
+        }
+        canonical = json.dumps(bundle_body, sort_keys=True, default=str).encode("utf-8")
+        sig = hmac.new(self._secret, canonical, hashlib.sha256).hexdigest()
+        return {**bundle_body, "bundle_hmac_sha256": sig}
 
     def export_revocation_list(self) -> list[dict[str, str]]:
         with self._lock, self._conn() as con:

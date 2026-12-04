@@ -544,3 +544,44 @@ class VoiceForensicAnalyzer:
         )
         custody = self.packager.package_forensic_report(audio, sr, report, original_bytes=original_bytes)
         return report.model_copy(update={"chain_of_custody": custody})
+
+    def analyze_with_abstention(
+        self,
+        audio: np.ndarray,
+        sr: int = 16000,
+        original_bytes: bytes | None = None,
+    ) -> ForensicEvidenceReport:
+        """Multi-window detector agreement & explicit forensic abstention (VF-40)."""
+        base = self.analyze(audio, sr, original_bytes=original_bytes)
+        q_n = max(int(0.25 * sr), 512)
+        short_probs: list[float] = []
+        if len(audio) >= q_n:
+            for pos in range(0, len(audio) - q_n + 1, q_n):
+                sp, _, _ = self._score_short_chunk(audio[pos : pos + q_n])
+                short_probs.append(sp)
+        mean_short = float(np.mean(short_probs)) if short_probs else base.synthetic_probability
+        disagreement = abs(base.synthetic_probability - mean_short)
+        ambiguous_band = (
+            base.origin_classification in ("likely_human", "likely_synthetic")
+            and 0.38 <= base.synthetic_probability <= 0.62
+        )
+        should_abstain = (
+            base.origin_classification == "uncertain_open_set"
+            or (disagreement >= 0.35 and base.origin_classification != "spliced_hybrid")
+            or ambiguous_band
+        )
+        if not should_abstain:
+            return base
+        findings = list(base.evidence_findings)
+        findings.append(
+            f"Forensic abstention triggered: 1s_prob={base.synthetic_probability:.3f}, 0.25s_mean={mean_short:.3f}, ood_novelty={base.open_set_novelty_score:.3f}."
+        )
+        abstained = base.model_copy(
+            update={
+                "origin_classification": "inconclusive_abstain",
+                "confidence_level": "abstain",
+                "evidence_findings": findings,
+            }
+        )
+        custody = self.packager.package_forensic_report(audio, sr, abstained, original_bytes=original_bytes)
+        return abstained.model_copy(update={"chain_of_custody": custody})

@@ -1,25 +1,21 @@
-# VoiceForensics & ProvenanceLab (v4.0)
+# VoiceForensics & ProvenanceLab (v5.0)
 
 [![CI](https://github.com/Ashin-06/VoiceForensics/actions/workflows/ci.yml/badge.svg)](https://github.com/Ashin-06/VoiceForensics/actions/workflows/ci.yml)
 ![Python 3.11-3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-**Ed25519 Hash-Linked Evidence Packaging (`vse-1.0`), Challenge-Verified & Hash-Only Biometric ConsentGuard, Key-Rotated Spread-Spectrum Watermarking, Provider-Dialect SSML Security Gateway, and Group-Disjoint Deepfake Calibration Research Toolkit.**
+**Trusted Ed25519 Signer Registry & Hash-Linked Custody (`vse-1.0`), Server-Transcribed Consent Challenges, AES-256-GCM Encrypted Biometric Templates, Multi-Window Forensic Abstention, Key-Rotated Watermarking, and Side-Channel Analysis Toolkit.**
 
-> **Research & Legal Disclaimer:** Default deepfake classifiers are calibrated on locally synthesized acoustic priors and have **not** yet been evaluated on ASVspoof 5 or In-the-Wild commercial deepfake corpora. Do **not** present synthetic-domain outputs as standalone forensic or legal proof.
+> **Research & Legal Disclaimer:** Default deepfake detectors are calibrated on locally synthesized acoustic priors and have **not** yet been evaluated on ASVspoof 5 or In-the-Wild commercial deepfake corpora. Use `analyze_with_abstention()` for conservative abstention and do **not** present synthetic-domain outputs as standalone forensic proof.
 
 ---
 
-## v4.0 Live Red-Team Remediation
+## v5.0 Security & Trust Upgrades
 
-- **Universal Route Authentication & Isolated Simulation App**: Production `create_app()` has **zero `/api/sim/*` routes** and requires `X-API-Token`/`X-Admin-Token` with granular RBAC on every endpoint except minimal `GET /health` (`{"status": "ok", "service": "voiceforensics", "version": "4.0.0"}`). Demo/simulation endpoints run exclusively in `create_sim_app()` (`voiceforensics serve --sim`).
-- **Redesigned Consent Issuance, Quota & Revocation Security**:
-  - `POST /api/consent/issue` requires a live one-time `POST /api/consent/challenge` phrase spoken by the authenticated owner, rejects out-of-policy purposes (e.g. `political_ad`), clamps `max_duration_s <= 120` and `max_generations <= 1000`, and verifies non-silent reference audio.
-  - **No Biometric Template Leakage**: `SignedConsentRecord` carries only `voiceprint_sha256`; raw float embeddings remain encrypted/isolated inside server-side `consent_voiceprints`.
-  - **Anti-Quota-Bypass & Append-Only Revocation**: Tracks cumulative per-`voice_id` usage in `voice_quota_usage` inside the DuckDB transaction so re-issuing consent cannot reset quotas. `revoke_consent` is append-only (never overwrites prior timestamp/reason).
-- **Ed25519 Asymmetric, Hash-Linked Chain of Custody (`VoiceEvidencePackager`)**:
-  - Hashes **both** `original_file_sha256` (raw uploaded bytes) and `decoded_pcm_sha256`, links three custody events (`audio_ingested` → `forensic_analyzed` → `report_sealed`), and signs with **Ed25519** (`verify_chain_with_public_key` / `POST /api/evidence/verify` works with ONLY `public_key_pem`).
-- **Fail-Fast `production_mode=True` & Decoded Audio Cap**: Refuses to start with `:memory:` DuckDB or ephemeral keys when `production_mode=True`; caps decoded audio at `120s` and maps malformed inputs to clean HTTP `400`/`422`.
+- **Trusted Forensic Signer Registry & External Trust Anchors (`VF-36`/`VF-39`)**: `TrustedSignerRegistry` stores registered Ed25519 signers with validity windows and revocation controls (`POST /api/signers/register`, `POST /api/signers/revoke`). `POST /api/evidence/verify` verifies strictly against the registry or a caller-supplied external key — arbitrary self-signed keys embedded inside an evidence packet return `signer_trusted=False, valid=False` (`verify_self_signed_integrity_only` is separated explicitly).
+- **Server-Transcribed Audio Consent Challenges (`VF-37`)**: Production `POST /api/consent/issue` **never** accepts client-supplied `spoken_transcript`; the server independently transcribes the uploaded audio (via `faster-whisper` or configured `consent_transcriber`), matches the issued one-time phrase, and binds `challenge_audio_sha256` into `SignedConsentRecord`.
+- **AES-256-GCM Encrypted Biometrics & Erasure Controls (`VF-38`)**: Server-side speaker voiceprints in DuckDB (`consent_voiceprints`) are encrypted at rest with **AES-256-GCM** using `VOICEFORENSICS_BIOMETRIC_KEY` (only SHA-256 commitments appear in `SignedConsentRecord`). Supports explicit deletion (`DELETE /api/consent/{consent_id}/biometric` / `delete_biometric_data`) and expired biometric purging (`purge_expired_biometrics`).
+- **Forensic Abstention (`VF-40`)**: `VoiceForensicAnalyzer.analyze_with_abstention()` compares 1.0s and 0.25s detectors alongside open-set novelty, returning `origin_classification="inconclusive_abstain"` when out-of-distribution or conflicting.
 
 ---
 

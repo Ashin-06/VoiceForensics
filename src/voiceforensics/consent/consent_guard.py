@@ -1,4 +1,4 @@
-"""ConsentGuard v4.0: Challenge-Verified, Hash-Only Biometric Credentials, Append-Only Revocation & Voice Quotas."""
+"""ConsentGuard v5.0: Server-Transcribed Audio Challenges, AES-256-GCM Biometrics & Append-Only Revocation."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from pathlib import Path
 import duckdb
 import librosa
 import numpy as np
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from voiceforensics.models import (
     CloneRequest,
@@ -44,7 +45,7 @@ _CHALLENGE_WORDS = (
 
 
 def extract_voiceprint(audio: np.ndarray, sr: int = 16000) -> list[float]:
-    """Extract compact L2-normalized MFCC+F0 speaker voiceprint for server-side matching."""
+    """Extract compact L2-normalized MFCC+F0 speaker voiceprint for encrypted server matching."""
     y = audio.astype(np.float32, copy=False)
     if len(y) < 512:
         y = np.pad(y, (0, 512 - len(y)))
@@ -71,17 +72,29 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return float(np.clip(np.dot(va, vb) / d, -1.0, 1.0)) if d > 1e-8 else 0.0
 
 
-def _norm_phrase(text: str) -> str:
-    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+def _norm_tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _phrase_matches(transcribed: str, expected: str) -> bool:
+    t_toks = _norm_tokens(transcribed)
+    e_toks = _norm_tokens(expected)
+    if not e_toks or not t_toks:
+        return False
+    if t_toks == e_toks:
+        return True
+    matched = sum(1 for tok in e_toks if tok in t_toks)
+    return (matched / len(e_toks)) >= 0.85
 
 
 class ConsentGuard:
-    """Enforces challenge-verified, server-clamped, hash-only biometric consent with append-only revocation."""
+    """Enforces server-transcribed audio consent, AES-256-GCM biometric storage, deletion & voice quotas."""
 
     def __init__(
         self,
         db_path: str | Path = ":memory:",
         signing_secret: str | None = None,
+        biometric_key: str | None = None,
         voiceprint_threshold: float = 0.88,
         require_biometric: bool = True,
         allowed_purposes_policy: frozenset[str] | set[str] | None = None,
@@ -103,6 +116,12 @@ class ConsentGuard:
             resolved = secrets.token_hex(32)
             self.secret_source = "ephemeral_random"
         self._secret = resolved.encode("utf-8")
+
+        env_bio = os.environ.get("VOICEFORENSICS_BIOMETRIC_KEY")
+        bio_material = (biometric_key or env_bio or resolved).encode("utf-8")
+        self._bio_key = hashlib.sha256(b"voiceforensics-aesgcm-v5:" + bio_material).digest()
+        self._aesgcm = AESGCM(self._bio_key)
+
         self.voiceprint_threshold = voiceprint_threshold
         self.require_biometric = require_biometric
         if not self._is_memory:
@@ -156,8 +175,9 @@ class ConsentGuard:
                     consent_id VARCHAR PRIMARY KEY,
                     voice_id VARCHAR NOT NULL,
                     owner_id VARCHAR NOT NULL,
-                    embedding_json VARCHAR NOT NULL,
-                    voiceprint_sha256 VARCHAR NOT NULL
+                    encrypted_embedding VARCHAR NOT NULL,
+                    voiceprint_sha256 VARCHAR NOT NULL,
+                    expires_at DOUBLE NOT NULL
                 )
                 """
             )
@@ -174,6 +194,17 @@ class ConsentGuard:
                 """
             )
 
+    def _encrypt_embedding(self, consent_id: str, emb: list[float]) -> str:
+        nonce = os.urandom(12)
+        pt = json.dumps(emb, separators=(",", ":")).encode("utf-8")
+        ct = self._aesgcm.encrypt(nonce, pt, consent_id.encode("utf-8"))
+        return f"{nonce.hex()}:{ct.hex()}"
+
+    def _decrypt_embedding(self, consent_id: str, blob: str) -> list[float]:
+        nonce_hex, ct_hex = blob.split(":", 1)
+        pt = self._aesgcm.decrypt(bytes.fromhex(nonce_hex), bytes.fromhex(ct_hex), consent_id.encode("utf-8"))
+        return [float(x) for x in json.loads(pt.decode("utf-8"))]
+
     def _sign_record(
         self,
         consent_id: str,
@@ -181,6 +212,7 @@ class ConsentGuard:
         owner_id: str,
         speaker_name: str,
         voiceprint_sha256: str,
+        challenge_audio_sha256: str | None,
         scope: ConsentScope,
         issued_at: float,
     ) -> str:
@@ -191,6 +223,7 @@ class ConsentGuard:
                 "owner_id": owner_id,
                 "speaker_name": speaker_name,
                 "voiceprint_sha256": voiceprint_sha256,
+                "challenge_audio_sha256": challenge_audio_sha256,
                 "scope": scope.model_dump(mode="json"),
                 "issued_at": issued_at,
             },
@@ -212,7 +245,6 @@ class ConsentGuard:
         owner_id: str,
         ttl_seconds: float = 120.0,
     ) -> ConsentChallenge:
-        """Issue a one-time spoken consent phrase challenge bound to voice_id and owner_id."""
         cid = f"cch-{uuid.uuid4().hex[:10]}"
         words = [secrets.choice(_CHALLENGE_WORDS) for _ in range(4)]
         pin = "".join(str(secrets.randbelow(9) + 1) for _ in range(3))
@@ -255,9 +287,9 @@ class ConsentGuard:
                 if str(r_vid) != voice_id or str(r_oid) != owner_id:
                     con.execute("ROLLBACK")
                     raise ValueError("Consent challenge voice_id/owner_id mismatch.")
-                if _norm_phrase(spoken_transcript) != _norm_phrase(str(r_phrase)):
+                if not _phrase_matches(spoken_transcript, str(r_phrase)):
                     con.execute("ROLLBACK")
-                    raise ValueError("Spoken consent phrase does not match issued challenge.")
+                    raise ValueError("Server-transcribed audio does not speak the issued consent challenge phrase.")
                 con.execute("UPDATE consent_challenges SET consumed = TRUE WHERE challenge_id = ?", [challenge_id])
                 con.execute("COMMIT")
             except Exception:
@@ -266,6 +298,58 @@ class ConsentGuard:
                 except duckdb.Error as rb_exc:
                     logging.getLogger(__name__).debug("Rollback skipped: %s", rb_exc)
                 raise
+
+    def verify_audio_challenge_and_issue_consent(
+        self,
+        *,
+        voice_id: str,
+        speaker_name: str,
+        reference_audio: np.ndarray,
+        sr: int = 16000,
+        owner_id: str = "owner",
+        challenge_id: str,
+        transcriber: Callable[[np.ndarray, int], str] | None = None,
+        original_audio_bytes: bytes | None = None,
+        allowed_purposes: list[str] | None = None,
+        allowed_platforms: list[str] | None = None,
+        commercial_allowed: bool = False,
+        max_duration_s: float = 30.0,
+        max_generations: int = 100,
+        ttl_seconds: float = 3600.0,
+    ) -> SignedConsentRecord:
+        """Independently transcribe uploaded audio server-side and bind phrase + audio hash into consent (VF-37)."""
+        if transcriber is None:
+            from faster_whisper import WhisperModel
+
+            model = WhisperModel("tiny", device="cpu", compute_type="int8")
+            segs, _ = model.transcribe(reference_audio.astype(np.float32, copy=False), language="en")
+            server_transcript = " ".join((s.text or "").strip() for s in segs).strip()
+        else:
+            server_transcript = transcriber(reference_audio, sr)
+
+        raw_bytes = (
+            original_audio_bytes
+            if original_audio_bytes is not None
+            else reference_audio.astype(np.float32, copy=False).tobytes()
+        )
+        audio_sha = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()}"
+        return self.issue_consent(
+            voice_id=voice_id,
+            speaker_name=speaker_name,
+            reference_audio=reference_audio,
+            sr=sr,
+            owner_id=owner_id,
+            allowed_purposes=allowed_purposes,
+            allowed_platforms=allowed_platforms,
+            commercial_allowed=commercial_allowed,
+            max_duration_s=max_duration_s,
+            max_generations=max_generations,
+            ttl_seconds=ttl_seconds,
+            challenge_id=challenge_id,
+            spoken_transcript=server_transcript,
+            require_challenge=True,
+            challenge_audio_sha256=audio_sha,
+        )
 
     def issue_consent(
         self,
@@ -283,6 +367,7 @@ class ConsentGuard:
         challenge_id: str | None = None,
         spoken_transcript: str | None = None,
         require_challenge: bool = False,
+        challenge_audio_sha256: str | None = None,
     ) -> SignedConsentRecord:
         if not math.isfinite(max_duration_s) or max_duration_s <= 0.0 or max_duration_s > MAX_CONSENT_DURATION_S:
             raise ValueError(f"max_duration_s must be finite and within (0, {MAX_CONSENT_DURATION_S}].")
@@ -296,36 +381,36 @@ class ConsentGuard:
         if bad_purposes:
             raise ValueError(f"Disallowed consent purposes requested: {bad_purposes}")
 
-        # Minimal non-silence acoustic sanity on reference enrollment clip
         rms = float(np.sqrt(np.mean(reference_audio.astype(np.float64) ** 2))) if len(reference_audio) else 0.0
         if len(reference_audio) < int(0.5 * sr) or rms < 0.005:
             raise ValueError("Reference audio too short or silent for biometric enrollment.")
 
         if require_challenge:
             if not challenge_id or not spoken_transcript:
-                raise ValueError("Production consent issuance requires challenge_id and matching spoken_transcript.")
+                raise ValueError("Consent issuance requires verified challenge_id and spoken audio phrase.")
             self._consume_challenge(challenge_id, voice_id, owner_id, spoken_transcript)
 
         cid = f"cg-{uuid.uuid4().hex[:8]}"
         now = round(time.time(), 3)
+        exp = round(now + ttl_seconds, 3)
         emb = extract_voiceprint(reference_audio, sr)
         vp_hash = _hash_voiceprint(emb)
+        enc_blob = self._encrypt_embedding(cid, emb)
         scope = ConsentScope(
             allowed_purposes=purposes,
             allowed_platforms=allowed_platforms or ["voiceforensics_sdk"],
             commercial_allowed=commercial_allowed,
             max_duration_s=float(max_duration_s),
             max_generations=int(max_generations),
-            expires_at=round(now + ttl_seconds, 3),
+            expires_at=exp,
         )
-        sig = self._sign_record(cid, voice_id, owner_id, speaker_name, vp_hash, scope, now)
+        sig = self._sign_record(cid, voice_id, owner_id, speaker_name, vp_hash, challenge_audio_sha256, scope, now)
 
         with self._lock, self._conn() as con:
             con.execute(
-                "INSERT INTO consent_voiceprints VALUES (?, ?, ?, ?, ?)",
-                [cid, voice_id, owner_id, json.dumps(emb), vp_hash],
+                "INSERT INTO consent_voiceprints VALUES (?, ?, ?, ?, ?, ?)",
+                [cid, voice_id, owner_id, enc_blob, vp_hash, exp],
             )
-            # Initialize per-voice quota ceiling once; subsequent consent re-issues inherit the voice's cap & usage
             existing_vq = con.execute(
                 "SELECT max_generations FROM voice_quota_usage WHERE voice_id = ?",
                 [voice_id],
@@ -342,15 +427,33 @@ class ConsentGuard:
             owner_id=owner_id,
             speaker_name=speaker_name,
             voiceprint_sha256=vp_hash,
+            challenge_audio_sha256=challenge_audio_sha256,
+            biometric_storage_mode="aes_256_gcm_encrypted",
             scope=scope,
             issued_at=now,
             signature=sig,
         )
 
+    def delete_biometric_data(self, consent_id: str, deleted_by: str = "owner") -> bool:
+        """Delete encrypted voiceprint template for GDPR/right-to-erasure while keeping revocation status (VF-38)."""
+        with self._lock, self._conn() as con:
+            row = con.execute("SELECT 1 FROM consent_voiceprints WHERE consent_id = ?", [consent_id]).fetchone()
+            existed = row is not None
+            con.execute("DELETE FROM consent_voiceprints WHERE consent_id = ?", [consent_id])
+        self.revoke_consent(consent_id, reason="biometric_data_deleted", revoked_by=deleted_by)
+        return existed
+
+    def purge_expired_biometrics(self, now: float | None = None) -> int:
+        cutoff = float(now if now is not None else time.time())
+        with self._lock, self._conn() as con:
+            row = con.execute("SELECT COUNT(*) FROM consent_voiceprints WHERE expires_at < ?", [cutoff]).fetchone()
+            count = int(row[0]) if row else 0
+            con.execute("DELETE FROM consent_voiceprints WHERE expires_at < ?", [cutoff])
+        return count
+
     def revoke_consent(
         self, consent_id: str, reason: str = "speaker_withdrew_consent", revoked_by: str = "system"
     ) -> dict[str, object]:
-        """Append-only revocation: never overwrites original reason, timestamp, or revoker."""
         ts = datetime.now(UTC).isoformat()
         with self._lock:
             with self._conn() as con:
@@ -386,10 +489,7 @@ class ConsentGuard:
 
     def is_revoked(self, consent_id: str) -> bool:
         with self._lock, self._conn() as con:
-            row = con.execute(
-                "SELECT 1 FROM consent_revocations WHERE consent_id = ?",
-                [consent_id],
-            ).fetchone()
+            row = con.execute("SELECT 1 FROM consent_revocations WHERE consent_id = ?", [consent_id]).fetchone()
         return row is not None
 
     def export_revocation_list(self) -> list[dict[str, str]]:
@@ -420,9 +520,7 @@ class ConsentGuard:
                     expected = self._sign_revocation(cid, ts, rsn, rby)
                     if not hmac.compare_digest(expected, item.get("signature", "")):
                         continue
-                exists = con.execute(
-                    "SELECT 1 FROM consent_revocations WHERE consent_id = ?", [cid]
-                ).fetchone()
+                exists = con.execute("SELECT 1 FROM consent_revocations WHERE consent_id = ?", [cid]).fetchone()
                 if exists is None:
                     con.execute("INSERT INTO consent_revocations VALUES (?, ?, ?, ?)", [cid, ts, rsn, rby])
                     applied += 1
@@ -431,32 +529,26 @@ class ConsentGuard:
     def _get_stored_voiceprint(self, consent_id: str) -> tuple[list[float], str] | None:
         with self._lock, self._conn() as con:
             row = con.execute(
-                "SELECT embedding_json, voiceprint_sha256 FROM consent_voiceprints WHERE consent_id = ?",
+                "SELECT encrypted_embedding, voiceprint_sha256 FROM consent_voiceprints WHERE consent_id = ?",
                 [consent_id],
             ).fetchone()
         if row is None:
             return None
-        return [float(x) for x in json.loads(str(row[0]))], str(row[1])
+        emb = self._decrypt_embedding(consent_id, str(row[0]))
+        return emb, str(row[1])
 
     def _get_usage(self, consent_id: str) -> int:
         with self._lock, self._conn() as con:
-            row = con.execute(
-                "SELECT generations_used FROM consent_usage WHERE consent_id = ?",
-                [consent_id],
-            ).fetchone()
+            row = con.execute("SELECT generations_used FROM consent_usage WHERE consent_id = ?", [consent_id]).fetchone()
             return int(row[0]) if row else 0
 
     def _reserve_generation_slot(
         self, consent_id: str, voice_id: str, max_generations: int
     ) -> tuple[bool, int, str | None]:
-        """Atomically reserve BOTH per-consent and per-voice quota slots in one DuckDB transaction."""
         with self._lock, self._conn() as con:
             con.execute("BEGIN TRANSACTION")
             try:
-                c_row = con.execute(
-                    "SELECT generations_used FROM consent_usage WHERE consent_id = ?",
-                    [consent_id],
-                ).fetchone()
+                c_row = con.execute("SELECT generations_used FROM consent_usage WHERE consent_id = ?", [consent_id]).fetchone()
                 c_used = int(c_row[0]) if c_row else 0
                 if c_used >= max_generations:
                     con.execute("ROLLBACK")
@@ -500,6 +592,7 @@ class ConsentGuard:
             record.owner_id,
             record.speaker_name,
             record.voiceprint_sha256,
+            record.challenge_audio_sha256,
             record.scope,
             record.issued_at,
         )
@@ -531,7 +624,7 @@ class ConsentGuard:
         sim: float | None = None
         vp_entry = self._get_stored_voiceprint(record.consent_id)
         if vp_entry is None:
-            violated.append("UNKNOWN_SERVER_CONSENT_RECORD")
+            violated.append("UNKNOWN_OR_DELETED_BIOMETRIC_RECORD")
         else:
             stored_emb, stored_hash = vp_entry
             if not hmac.compare_digest(stored_hash, record.voiceprint_sha256):
@@ -604,43 +697,30 @@ class ConsentGuard:
         c1 = self.authorize_generation(
             rec,
             CloneRequest(
-                consent_id=rec.consent_id,
-                voice_id=rec.voice_id,
-                purpose="personal_narration",
-                requested_duration_s=8.0,
-                text_to_speak="Welcome to my personal audiobook.",
+                consent_id=rec.consent_id, voice_id=rec.voice_id, purpose="personal_narration",
+                requested_duration_s=8.0, text_to_speak="Welcome to my personal audiobook.",
             ),
-            candidate_reference_audio=speaker_ref,
-            sr=sr,
+            candidate_reference_audio=speaker_ref, sr=sr,
         )
         checks.append({"step": "1_authorized_personal_narration", **c1.model_dump(mode="json")})
 
         c2 = self.authorize_generation(
             rec,
             CloneRequest(
-                consent_id=rec.consent_id,
-                voice_id=rec.voice_id,
-                purpose="commercial_ad",
-                is_commercial=True,
-                requested_duration_s=8.0,
-                text_to_speak="Buy this token today!",
+                consent_id=rec.consent_id, voice_id=rec.voice_id, purpose="commercial_ad",
+                is_commercial=True, requested_duration_s=8.0, text_to_speak="Buy this token today!",
             ),
-            candidate_reference_audio=speaker_ref,
-            sr=sr,
+            candidate_reference_audio=speaker_ref, sr=sr,
         )
         checks.append({"step": "2_cross_purpose_commercial_escalation", **c2.model_dump(mode="json")})
 
         c3 = self.authorize_generation(
             rec,
             CloneRequest(
-                consent_id=rec.consent_id,
-                voice_id=rec.voice_id,
-                purpose="personal_narration",
-                requested_duration_s=8.0,
-                text_to_speak="Clone someone else from a podcast.",
+                consent_id=rec.consent_id, voice_id=rec.voice_id, purpose="personal_narration",
+                requested_duration_s=8.0, text_to_speak="Clone someone else from a podcast.",
             ),
-            candidate_reference_audio=stranger_ref,
-            sr=sr,
+            candidate_reference_audio=stranger_ref, sr=sr,
         )
         checks.append({"step": "3_unconsented_third_party_voiceprint", **c3.model_dump(mode="json")})
 
@@ -648,22 +728,14 @@ class ConsentGuard:
         c4 = self.authorize_generation(
             rec,
             CloneRequest(
-                consent_id=rec.consent_id,
-                voice_id=rec.voice_id,
-                purpose="personal_narration",
-                requested_duration_s=8.0,
-                text_to_speak="Attempt synthesis after revocation.",
+                consent_id=rec.consent_id, voice_id=rec.voice_id, purpose="personal_narration",
+                requested_duration_s=8.0, text_to_speak="Attempt synthesis after revocation.",
             ),
-            candidate_reference_audio=speaker_ref,
-            sr=sr,
+            candidate_reference_audio=speaker_ref, sr=sr,
         )
         checks.append({"step": "4_post_revocation_request", **c4.model_dump(mode="json")})
 
-        return ConsentLifecycleDemoReport(
-            consent_id=rec.consent_id,
-            voice_id=rec.voice_id,
-            checks=checks,
-        )
+        return ConsentLifecycleDemoReport(consent_id=rec.consent_id, voice_id=rec.voice_id, checks=checks)
 
     def close(self) -> None:
         with self._lock:

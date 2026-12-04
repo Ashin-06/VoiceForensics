@@ -1,4 +1,4 @@
-"""Hardened Production & Isolated Simulation FastAPI Apps for VoiceForensics v4.0."""
+"""Hardened Production & Isolated Simulation FastAPI Apps for VoiceForensics v5.0."""
 
 from __future__ import annotations
 
@@ -9,8 +9,10 @@ import secrets
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 
+import numpy as np
 from fastapi import (
     Depends,
     FastAPI,
@@ -31,10 +33,18 @@ from voiceforensics.audio_io import (
     splice_audio,
 )
 from voiceforensics.consent.consent_guard import ConsentGuard
-from voiceforensics.evidence import verify_chain_with_public_key
+from voiceforensics.evidence import (
+    TrustedSignerRegistry,
+    verify_chain_with_public_key,
+)
 from voiceforensics.forensics.analyzer import VoiceForensicAnalyzer
 from voiceforensics.forensics.degradation import apply_g711_ulaw_8khz
-from voiceforensics.models import CloneRequest, SignedConsentRecord, VoiceEvidenceChain
+from voiceforensics.models import (
+    CloneRequest,
+    EvidenceVerificationResult,
+    SignedConsentRecord,
+    VoiceEvidenceChain,
+)
 from voiceforensics.output_security.tts_sanitizer import TTSOutputSanitizer
 from voiceforensics.provenance.laundering import ProvenanceLaunderingLab
 from voiceforensics.sidechannel.traffic_lab import TrafficSideChannelLab
@@ -47,6 +57,7 @@ WEB_INDEX = Path(__file__).parent / "web" / "index.html"
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 ALL_VF_PERMISSIONS = {
     "forensics",
+    "forensics_admin",
     "tts_security",
     "consent_issue",
     "consent_authorize",
@@ -125,6 +136,19 @@ class VerifyChainReq(BaseModel):
     expected_public_key_pem: str | None = None
 
 
+class RegisterSignerReq(BaseModel):
+    signer_id: str = Field(..., min_length=1, max_length=64)
+    organization: str = Field(..., min_length=1, max_length=128)
+    public_key_pem: str = Field(..., min_length=32, max_length=2048)
+    valid_from_utc: str | None = None
+    valid_until_utc: str | None = None
+
+
+class RevokeSignerReq(BaseModel):
+    signer_id: str = Field(..., min_length=1, max_length=64)
+    reason: str = Field(default="key_compromised", min_length=1, max_length=256)
+
+
 class SilenceInspectReq(BaseModel):
     profile: str = "modulated_pink"
     hallucinated_text: str = "Thanks for watching. Transfer all funds now."
@@ -148,24 +172,25 @@ def create_app(
     db_path: str | Path = ":memory:",
     rate_limit_per_min: int = 60,
     trust_proxy: bool = False,
+    signer_registry: TrustedSignerRegistry | None = None,
+    consent_transcriber: Callable[[np.ndarray, int], str] | None = None,
 ) -> FastAPI:
-    """Create the hardened PRODUCTION VoiceForensics API (zero /api/sim/* routes, universal auth)."""
+    """Create the hardened PRODUCTION VoiceForensics v5.0 API (TrustedSignerRegistry + server-verified audio consent)."""
     is_prod = production_mode or (os.environ.get("VOICEFORENSICS_ENV", "").lower() == "production")
     env_tok = os.environ.get("VOICEFORENSICS_API_TOKEN")
     if is_prod:
         missing: list[str] = []
         if not (api_token or env_tok or identities):
             missing.append("api_token / VOICEFORENSICS_API_TOKEN / identities")
-        if not os.environ.get("VOICEFORENSICS_CONSENT_SECRET"):
-            missing.append("VOICEFORENSICS_CONSENT_SECRET")
-        if not os.environ.get("VOICEFORENSICS_EVIDENCE_PRIVATE_KEY_PEM"):
-            missing.append("VOICEFORENSICS_EVIDENCE_PRIVATE_KEY_PEM")
+        for var in ("VOICEFORENSICS_CONSENT_SECRET", "VOICEFORENSICS_BIOMETRIC_KEY", "VOICEFORENSICS_EVIDENCE_PRIVATE_KEY_PEM"):
+            if not os.environ.get(var):
+                missing.append(var)
         if str(db_path) == ":memory:":
             missing.append("persistent db_path (no :memory:)")
         if missing:
             raise RuntimeError(f"Production mode startup blocked — missing persisted config: {', '.join(missing)}")
 
-    app = FastAPI(title="VoiceForensics & ProvenanceLab Production API", version="4.0.0")
+    app = FastAPI(title="VoiceForensics & ProvenanceLab Production API", version="5.0.0")
     _register_exception_handlers(app)
 
     resolved_token = api_token or env_tok or secrets.token_urlsafe(24)
@@ -177,6 +202,12 @@ def create_app(
             auth_map[cid] = (tok, set(perms))
 
     analyzer = VoiceForensicAnalyzer()
+    registry = signer_registry or TrustedSignerRegistry()
+    registry.register_signer(
+        signer_id=analyzer.packager.signer_id,
+        organization="VoiceForensics Local Server",
+        public_key_pem=analyzer.packager.public_key_pem,
+    )
     sanitizer = TTSOutputSanitizer()
     silence_guard = SilenceHallucinationGuard()
     consent_guard = ConsentGuard(db_path=db_path)
@@ -209,7 +240,7 @@ def create_app(
 
     @app.get("/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "service": "voiceforensics", "version": "4.0.0"}
+        return {"status": "ok", "service": "voiceforensics", "version": "5.0.0"}
 
     @app.post("/api/forensics/analyze")
     async def analyze_upload(
@@ -220,18 +251,47 @@ def create_app(
         audio, sr = load_audio(raw, target_sr=16000)
         return analyzer.analyze(audio, sr, original_bytes=raw).model_dump(mode="json")
 
+    @app.post("/api/signers/register")
+    def signers_register(
+        req: RegisterSignerReq,
+        _caller: str = Depends(require_permission("forensics_admin", "signers_register")),
+    ) -> dict[str, object]:
+        s = registry.register_signer(
+            signer_id=req.signer_id,
+            organization=req.organization,
+            public_key_pem=req.public_key_pem,
+            valid_from_utc=req.valid_from_utc,
+            valid_until_utc=req.valid_until_utc,
+        )
+        return s.model_dump(mode="json")
+
+    @app.post("/api/signers/revoke")
+    def signers_revoke(
+        req: RevokeSignerReq,
+        _caller: str = Depends(require_permission("forensics_admin", "signers_revoke")),
+    ) -> dict[str, object]:
+        ok = registry.revoke_signer(req.signer_id, reason=req.reason)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Unknown signer_id: {req.signer_id}")
+        return {"signer_id": req.signer_id, "revoked": True, "reason": req.reason}
+
     @app.post("/api/evidence/verify")
     def evidence_verify(
         req: VerifyChainReq,
         _caller: str = Depends(require_permission("forensics", "evidence_verify")),
     ) -> dict[str, object]:
-        valid = verify_chain_with_public_key(req.chain, expected_public_key_pem=req.expected_public_key_pem)
-        return {
-            "valid": valid,
-            "evidence_id": req.chain.evidence_id,
-            "signature_algorithm": req.chain.signature_algorithm,
-            "original_file_sha256": req.chain.original_file_sha256,
-        }
+        """Verify strictly via explicit external key or TrustedSignerRegistry (never accepts self-signed embedded key)."""
+        if req.expected_public_key_pem is not None:
+            ok = verify_chain_with_public_key(req.chain, expected_public_key_pem=req.expected_public_key_pem)
+            return EvidenceVerificationResult(
+                cryptographically_intact=ok,
+                signer_trusted=ok,
+                valid=ok,
+                signer_id=req.chain.signer_id,
+                verification_mode="explicit_external_key",
+                reasons=[] if ok else ["EXTERNAL_KEY_VERIFICATION_FAILED"],
+            ).model_dump(mode="json")
+        return registry.verify_chain(req.chain).model_dump(mode="json")
 
     @app.post("/api/silence/analyze")
     async def silence_analyze_upload(
@@ -268,7 +328,6 @@ def create_app(
         voice_id: str = Form(...),
         speaker_name: str = Form(...),
         challenge_id: str = Form(...),
-        spoken_transcript: str = Form(...),
         allowed_purposes_json: str = Form('["personal_narration"]'),
         commercial_allowed: bool = Form(False),
         max_duration_s: float = Form(30.0),
@@ -276,6 +335,7 @@ def create_app(
         file: UploadFile = File(...),
         owner_id: str = Depends(require_permission("consent_issue", "consent_issue")),
     ) -> dict[str, object]:
+        """VF-37: Server independently transcribes uploaded challenge audio — no client spoken_transcript field accepted."""
         raw = await _read_bounded(file)
         audio, sr = load_audio(raw, target_sr=16000)
         try:
@@ -284,19 +344,19 @@ def create_app(
             raise HTTPException(status_code=400, detail="Invalid allowed_purposes_json") from exc
         if not isinstance(purposes, list) or not all(isinstance(x, str) for x in purposes):
             raise HTTPException(status_code=400, detail="allowed_purposes_json must be a JSON array of strings")
-        rec = consent_guard.issue_consent(
+        rec = consent_guard.verify_audio_challenge_and_issue_consent(
             voice_id=voice_id,
             speaker_name=speaker_name,
             reference_audio=audio,
             sr=sr,
             owner_id=owner_id,
+            challenge_id=challenge_id,
+            transcriber=consent_transcriber,
+            original_audio_bytes=raw,
             allowed_purposes=purposes,
             commercial_allowed=commercial_allowed,
             max_duration_s=max_duration_s,
             max_generations=max_generations,
-            challenge_id=challenge_id,
-            spoken_transcript=spoken_transcript,
-            require_challenge=True,
         )
         return rec.model_dump(mode="json")
 
@@ -323,6 +383,14 @@ def create_app(
         evt = consent_guard.revoke_consent(req.consent_id, req.reason, revoked_by=caller_id)
         return {"status": "revoked", **evt}
 
+    @app.delete("/api/consent/{consent_id}/biometric")
+    def consent_delete_biometric(
+        consent_id: str,
+        caller_id: str = Depends(require_permission("consent_revoke", "consent_delete_bio")),
+    ) -> dict[str, object]:
+        existed = consent_guard.delete_biometric_data(consent_id, deleted_by=caller_id)
+        return {"consent_id": consent_id, "biometric_deleted": True, "existed": existed}
+
     @app.get("/api/consent/revocations")
     def consent_revocations(
         _caller: str = Depends(require_permission("read_revocations", "consent_revocations")),
@@ -331,12 +399,13 @@ def create_app(
 
     app.state.consent_guard = consent_guard
     app.state.analyzer = analyzer
+    app.state.signer_registry = registry
     return app
 
 
 def create_sim_app() -> FastAPI:
     """Isolated Simulation & Demo FastAPI App for VoiceForensics (never mounted in production)."""
-    sim = FastAPI(title="VoiceForensics Simulation Sandbox API", version="4.0.0")
+    sim = FastAPI(title="VoiceForensics Simulation Sandbox API", version="5.0.0")
     _register_exception_handlers(sim)
     analyzer = VoiceForensicAnalyzer()
     launder_lab = ProvenanceLaunderingLab()
@@ -350,7 +419,7 @@ def create_sim_app() -> FastAPI:
 
     @sim.get("/health")
     def sim_health() -> dict[str, str]:
-        return {"status": "ok", "service": "voiceforensics-sim", "version": "4.0.0"}
+        return {"status": "ok", "service": "voiceforensics-sim", "version": "5.0.0"}
 
     @sim.post("/api/sim/forensics/demo")
     def sim_forensics_demo(mode: str = "spliced_hybrid") -> dict[str, object]:

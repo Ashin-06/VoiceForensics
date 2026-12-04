@@ -45,6 +45,32 @@ class UnknownGeneratorReport(BaseModel):
     n_unseen_synthetic_test: int
 
 
+class TrustedSigner(BaseModel):
+    """Registered forensic signing identity inside TrustedSignerRegistry (VF-39)."""
+
+    signer_id: str
+    organization: str
+    public_key_pem: str
+    valid_from_utc: str
+    valid_until_utc: str
+    revoked: bool = False
+    revoked_at: str | None = None
+    revoke_reason: str | None = None
+
+
+class EvidenceVerificationResult(BaseModel):
+    """Explicit separation of cryptographic chain integrity vs external signer trust (VF-36/39)."""
+
+    cryptographically_intact: bool
+    signer_trusted: bool
+    valid: bool
+    signer_id: str | None = None
+    signer_revoked: bool = False
+    key_valid_at_signing_time: bool = False
+    verification_mode: str
+    reasons: list[str] = Field(default_factory=list)
+
+
 class CustodyEvent(BaseModel):
     """Hash-linked step inside a VoiceEvidenceChain custody log."""
 
@@ -57,10 +83,11 @@ class CustodyEvent(BaseModel):
 
 
 class VoiceEvidenceChain(BaseModel):
-    """Ed25519-signed, hash-linked Chain-of-Custody envelope (vse-1.0, VF-35)."""
+    """Ed25519-signed, hash-linked Chain-of-Custody envelope (vse-1.0, VF-35/36)."""
 
     schema_version: str = "vse-1.0"
     evidence_id: str
+    signer_id: str = "voiceforensics-local-signer"
     original_file_sha256: str
     decoded_pcm_sha256: str
     recording_sha256: str
@@ -231,13 +258,15 @@ class ConsentChallenge(BaseModel):
 
 
 class SignedConsentRecord(BaseModel):
-    """Signed consent credential containing biometric SHA-256 commitment (raw floats stay server-side)."""
+    """Signed consent credential containing biometric SHA-256 commitment (raw vector AES-GCM encrypted server-side)."""
 
     consent_id: str
     voice_id: str
     owner_id: str = "owner"
     speaker_name: str
     voiceprint_sha256: str
+    challenge_audio_sha256: str | None = None
+    biometric_storage_mode: str = "aes_256_gcm_encrypted"
     scope: ConsentScope
     issued_at: float
     signature: str

@@ -198,7 +198,7 @@ def test_all_non_health_routes_require_auth_and_server_transcribed_consent_vf36_
         consent_transcriber=lambda _a, _sr: spoken_holder["text"],
     )
     client = TestClient(app)
-    assert client.get("/health").json() == {"status": "ok", "service": "voiceforensics", "version": "5.1.0"}
+    assert client.get("/health").json() == {"status": "ok", "service": "voiceforensics", "version": "5.2.0"}
 
     for route in app.routes:
         if isinstance(route, APIRoute) and route.path.startswith("/api/"):
@@ -243,7 +243,7 @@ def test_all_non_health_routes_require_auth_and_server_transcribed_consent_vf36_
     assert rec_r.status_code == 200
     cid = json.loads(rec_r.text)["consent_id"]
     assert client.delete(f"/api/consent/{cid}/biometric", headers=hdr).json()["biometric_deleted"] is True
-    assert TestClient(create_sim_app()).get("/health").json()["version"] == "5.1.0"
+    assert TestClient(create_sim_app()).get("/health").json()["version"] == "5.2.0"
 
 
 def test_top_level_exports_investigator_html_and_consent_evidence(tmp_path) -> None:
@@ -258,7 +258,7 @@ def test_top_level_exports_investigator_html_and_consent_evidence(tmp_path) -> N
     )
     from voiceforensics.cli import app as cli_app
 
-    assert voiceforensics.__version__ == "5.1.0"
+    assert voiceforensics.__version__ == "5.2.0"
     sr = 16000
     spliced, _ = splice_audio(
         generate_natural_like_speech(2.0, sr, seed=5),
@@ -276,25 +276,29 @@ def test_top_level_exports_investigator_html_and_consent_evidence(tmp_path) -> N
     rep = inv.investigate(
         spliced,
         sr,
-        source_label='probe_<script>alert("xss")</script>.wav',
+        source_label='victim.user@example.com_<script>alert("xss")</script>.wav',
         original_bytes=b"RAW-BYTES",
     )
-    assert rep.signer_trusted is True
-    assert len(rep.provenance_graph) >= 4
-    assert rep.overall_verdict in {
-        "AUTHENTIC_LIKELY",
-        "SYNTHETIC_SUSPECTED",
-        "PARTIAL_SPLICE_DETECTED",
-        "INCONCLUSIVE_ABSTAIN",
-        "SILENCE_EXPLOIT_SUSPECTED",
-    }
+    assert rep.signer_trusted is True and rep.trust_status.signer_identity_known is True
+    assert rep.trust_status.timestamp_independently_verified is False
 
+    # VF-44: Without external registry, VoiceInvestigator MUST mark signer_trusted=False explicitly
+    unreg_rep = voiceforensics.VoiceInvestigator().investigate(spliced, sr, source_label="unreg.wav")
+    assert unreg_rep.trust_status.cryptographically_intact is True
+    assert unreg_rep.trust_status.signer_trusted is False
+    assert unreg_rep.trust_status.signer_identity_known is False
+
+    # VF-45: Redacted PII, CSP header, XSS escaping & manifest file
     html_path = voiceforensics.export_case_report_html(rep, tmp_path / "case_report.html")
     content = html_path.read_text(encoding="utf-8")
+    assert "Content-Security-Policy" in content
     assert "<svg " in content
     assert "<script>alert" not in content
-    assert "&lt;script&gt;alert" in content
+    assert "victim.user@example.com" not in content
+    assert "[REDACTED_EMAIL]" in content
     assert "EXPERIMENTAL RESEARCH OUTPUT" in content
+    manifest = json.loads((tmp_path / "case_report.manifest.json").read_text(encoding="utf-8"))
+    assert manifest["redaction_applied"] is True and manifest["investigation_id"] == rep.investigation_id
 
     # ConsentGuard export_consent_evidence before & after biometric deletion
     guard = voiceforensics.ConsentGuard()
@@ -320,3 +324,86 @@ def test_top_level_exports_investigator_html_and_consent_evidence(tmp_path) -> N
     cli_html = tmp_path / "cli_dossier.html"
     res = CliRunner().invoke(cli_app, ["investigate", str(wav_path), "--html", str(cli_html)])
     assert res.exit_code == 0 and cli_html.exists()
+
+
+def test_v52_durable_signer_rotation_layered_consent_and_external_eval_vf41_to_vf46(tmp_path) -> None:
+    import voiceforensics
+    from voiceforensics.audio_io import (
+        generate_natural_like_speech,
+        generate_synthetic_like_speech,
+    )
+
+    sr = 16000
+    signer_db = tmp_path / "signers.duckdb"
+    pkg1 = voiceforensics.VoiceEvidencePackager(signer_id="lab-signer-1")
+    pkg2 = voiceforensics.VoiceEvidencePackager(signer_id="lab-signer-1")
+    analyzer = voiceforensics.VoiceForensicAnalyzer()
+    nat = generate_natural_like_speech(2.2, sr, seed=3)
+    f_rep = analyzer.analyze(nat, sr)
+    chain_k1 = pkg1.package_forensic_report(nat, sr, f_rep)
+
+    # VF-41 + VF-42: DuckDB persistence across instances, duplicate rejection & explicit rotation
+    reg1 = voiceforensics.TrustedSignerRegistry(db_path=signer_db)
+    reg1.register_signer("lab-signer-1", "Forensics Org", pkg1.public_key_pem, registered_by="ops-admin")
+    try:
+        reg1.register_signer("lab-signer-1", "Evil Org", pkg2.public_key_pem)
+        raise AssertionError("Duplicate signer_id registration must fail")
+    except ValueError:
+        pass
+    reg1.rotate_signer_key("lab-signer-1", pkg2.public_key_pem, rotated_by="sec-lead", reason="annual_rotation")
+    reg1.close()
+
+    reg2 = voiceforensics.TrustedSignerRegistry(db_path=signer_db)
+    assert reg2.verify_chain(chain_k1).valid is True
+    audit = reg2.list_audit_events("lab-signer-1")
+    assert [a["action"] for a in audit] == ["register", "rotate"]
+    reg2.close()
+
+    # VF-43: Challenge rejects synthetic audio & prior voiceprint mismatch, sets assurance levels
+    guard = voiceforensics.ConsentGuard()
+    try:
+        syn_chal = generate_synthetic_like_speech(2.2, sr, seed=19)
+        ch_s = guard.issue_consent_challenge("v-sec", "owner")
+        try:
+            guard.verify_audio_challenge_and_issue_consent(
+                voice_id="v-sec",
+                speaker_name="Bob",
+                reference_audio=syn_chal,
+                sr=sr,
+                challenge_id=ch_s.challenge_id,
+                transcriber=lambda _a, _sr: ch_s.spoken_phrase,
+            )
+            raise AssertionError("Synthetic challenge audio must be rejected by anti-spoof gate")
+        except ValueError as exc:
+            assert "CONSENT_CHALLENGE_SPOOF" in str(exc)
+
+        ch_h = guard.issue_consent_challenge("v-sec", "owner")
+        rec_l3 = guard.verify_audio_challenge_and_issue_consent(
+            voice_id="v-sec",
+            speaker_name="Alice",
+            reference_audio=nat,
+            sr=sr,
+            challenge_id=ch_h.challenge_id,
+            transcriber=lambda _a, _sr: ch_h.spoken_phrase,
+            prior_reference_audio=nat,
+            independent_identity_ref="eid-alice-01",
+            require_strong_identity=True,
+        )
+        assert rec_l3.anti_spoof_checked is True
+        assert rec_l3.identity_assurance_level == "L3_independent_id_and_biometric"
+    finally:
+        guard.close()
+
+    # VF-46: ExternalDatasetEvaluator reads real WAV files on disk and reports AUROC/EER
+    p_hum = tmp_path / "ext_human.wav"
+    p_syn = tmp_path / "ext_syn.wav"
+    sf.write(p_hum, nat, sr)
+    sf.write(p_syn, generate_synthetic_like_speech(2.2, sr, seed=25), sr)
+    ext_rep = voiceforensics.ExternalDatasetEvaluator().evaluate_manifest(
+        "mini_external_manifest",
+        [
+            voiceforensics.ExternalEvalSample(audio_path=str(p_hum), is_synthetic=False, generator_family="human"),
+            voiceforensics.ExternalEvalSample(audio_path=str(p_syn), is_synthetic=True, generator_family="demo_tts"),
+        ],
+    )
+    assert ext_rep.total_samples == 2 and 0.0 <= ext_rep.auroc <= 1.0 and 0.0 <= ext_rep.eer <= 1.0

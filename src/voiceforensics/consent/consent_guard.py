@@ -215,6 +215,10 @@ class ConsentGuard:
         challenge_audio_sha256: str | None,
         scope: ConsentScope,
         issued_at: float,
+        anti_spoof_checked: bool = False,
+        anti_spoof_synthetic_probability: float | None = None,
+        identity_assurance_level: str = "L0_enrollment_only",
+        independent_identity_ref: str | None = None,
     ) -> str:
         payload = json.dumps(
             {
@@ -224,6 +228,10 @@ class ConsentGuard:
                 "speaker_name": speaker_name,
                 "voiceprint_sha256": voiceprint_sha256,
                 "challenge_audio_sha256": challenge_audio_sha256,
+                "anti_spoof_checked": anti_spoof_checked,
+                "anti_spoof_synthetic_probability": anti_spoof_synthetic_probability,
+                "identity_assurance_level": identity_assurance_level,
+                "independent_identity_ref": independent_identity_ref,
                 "scope": scope.model_dump(mode="json"),
                 "issued_at": issued_at,
             },
@@ -309,6 +317,10 @@ class ConsentGuard:
         owner_id: str = "owner",
         challenge_id: str,
         transcriber: Callable[[np.ndarray, int], str] | None = None,
+        anti_spoof_checker: Callable[[np.ndarray, int], tuple[bool, float, str]] | None = None,
+        prior_reference_audio: np.ndarray | None = None,
+        independent_identity_ref: str | None = None,
+        require_strong_identity: bool = False,
         original_audio_bytes: bytes | None = None,
         allowed_purposes: list[str] | None = None,
         allowed_platforms: list[str] | None = None,
@@ -317,7 +329,46 @@ class ConsentGuard:
         max_generations: int = 100,
         ttl_seconds: float = 3600.0,
     ) -> SignedConsentRecord:
-        """Independently transcribe uploaded audio server-side and bind phrase + audio hash into consent (VF-37)."""
+        """Layered consent verification: server ASR + anti-spoof + optional prior voiceprint/external ID (VF-37/43)."""
+        if require_strong_identity and (prior_reference_audio is None or not independent_identity_ref):
+            raise ValueError(
+                "CONSENT_STRONG_IDENTITY_REQUIRED: challenge transcription alone cannot authorize strong-identity consent without prior_reference_audio and independent_identity_ref."
+            )
+
+        # Layer 1: Anti-spoof & synthetic speech check on challenge audio
+        if anti_spoof_checker is not None:
+            is_human_ok, synth_prob, spoof_label = anti_spoof_checker(reference_audio, sr)
+        else:
+            from voiceforensics.forensics.analyzer import VoiceForensicAnalyzer
+
+            rep = VoiceForensicAnalyzer(sr=sr).analyze(reference_audio, sr)
+            synth_prob = float(rep.synthetic_probability)
+            spoof_label = rep.origin_classification
+            is_human_ok = spoof_label not in {"likely_synthetic", "spliced_hybrid"}
+        if not is_human_ok:
+            raise ValueError(
+                f"CONSENT_CHALLENGE_SPOOF_OR_SYNTHETIC_DETECTED: origin='{spoof_label}', p_syn={synth_prob:.3f}."
+            )
+
+        # Layer 2: Optional verification against a previously established speaker voiceprint
+        assurance_level = "L1_challenge_and_antispoof"
+        if prior_reference_audio is not None:
+            cand_vp = extract_voiceprint(reference_audio, sr)
+            prior_vp = extract_voiceprint(prior_reference_audio, sr)
+            sim = _cosine(cand_vp, prior_vp)
+            if sim < self.voiceprint_threshold:
+                raise ValueError(
+                    f"CONSENT_PRIOR_IDENTITY_VOICEPRINT_MISMATCH: similarity={sim:.3f} < {self.voiceprint_threshold:.3f}."
+                )
+            assurance_level = (
+                "L3_independent_id_and_biometric"
+                if independent_identity_ref
+                else "L2_prior_voiceprint_verified"
+            )
+        elif independent_identity_ref:
+            assurance_level = "L2_external_id_with_challenge"
+
+        # Layer 3: Server-side speech transcription matching issued one-time phrase
         if transcriber is None:
             from faster_whisper import WhisperModel
 
@@ -349,6 +400,10 @@ class ConsentGuard:
             spoken_transcript=server_transcript,
             require_challenge=True,
             challenge_audio_sha256=audio_sha,
+            anti_spoof_checked=True,
+            anti_spoof_synthetic_probability=round(synth_prob, 4),
+            identity_assurance_level=assurance_level,
+            independent_identity_ref=independent_identity_ref,
         )
 
     def issue_consent(
@@ -368,6 +423,10 @@ class ConsentGuard:
         spoken_transcript: str | None = None,
         require_challenge: bool = False,
         challenge_audio_sha256: str | None = None,
+        anti_spoof_checked: bool = False,
+        anti_spoof_synthetic_probability: float | None = None,
+        identity_assurance_level: str = "L0_enrollment_only",
+        independent_identity_ref: str | None = None,
     ) -> SignedConsentRecord:
         if not math.isfinite(max_duration_s) or max_duration_s <= 0.0 or max_duration_s > MAX_CONSENT_DURATION_S:
             raise ValueError(f"max_duration_s must be finite and within (0, {MAX_CONSENT_DURATION_S}].")
@@ -404,7 +463,20 @@ class ConsentGuard:
             max_generations=int(max_generations),
             expires_at=exp,
         )
-        sig = self._sign_record(cid, voice_id, owner_id, speaker_name, vp_hash, challenge_audio_sha256, scope, now)
+        sig = self._sign_record(
+            cid,
+            voice_id,
+            owner_id,
+            speaker_name,
+            vp_hash,
+            challenge_audio_sha256,
+            scope,
+            now,
+            anti_spoof_checked=anti_spoof_checked,
+            anti_spoof_synthetic_probability=anti_spoof_synthetic_probability,
+            identity_assurance_level=identity_assurance_level,
+            independent_identity_ref=independent_identity_ref,
+        )
 
         with self._lock, self._conn() as con:
             con.execute(
@@ -429,6 +501,10 @@ class ConsentGuard:
             voiceprint_sha256=vp_hash,
             challenge_audio_sha256=challenge_audio_sha256,
             biometric_storage_mode="aes_256_gcm_encrypted",
+            anti_spoof_checked=anti_spoof_checked,
+            anti_spoof_synthetic_probability=anti_spoof_synthetic_probability,
+            identity_assurance_level=identity_assurance_level,
+            independent_identity_ref=independent_identity_ref,
             scope=scope,
             issued_at=now,
             signature=sig,
@@ -544,6 +620,8 @@ class ConsentGuard:
             "biometric_enrolled": biometric_enrolled,
             "biometric_erased": biometric_erased,
             "voiceprint_sha256": vp_sha,
+            "identity_assurance_level": record.identity_assurance_level if record else "unknown",
+            "anti_spoof_checked": record.anti_spoof_checked if record else False,
             "revocation_listener_count": listener_count,
             "exported_at_utc": exported_at,
         }
@@ -654,6 +732,10 @@ class ConsentGuard:
             record.challenge_audio_sha256,
             record.scope,
             record.issued_at,
+            anti_spoof_checked=record.anti_spoof_checked,
+            anti_spoof_synthetic_probability=record.anti_spoof_synthetic_probability,
+            identity_assurance_level=record.identity_assurance_level,
+            independent_identity_ref=record.independent_identity_ref,
         )
         if not hmac.compare_digest(expected_sig, record.signature):
             violated.append("INVALID_CONSENT_SIGNATURE")

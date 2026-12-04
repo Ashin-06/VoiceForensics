@@ -46,16 +46,22 @@ class UnknownGeneratorReport(BaseModel):
 
 
 class TrustedSigner(BaseModel):
-    """Registered forensic signing identity inside TrustedSignerRegistry (VF-39)."""
+    """Registered forensic signing identity inside durable TrustedSignerRegistry (VF-39/41/42)."""
 
     signer_id: str
+    key_id: str = "k1"
     organization: str
     public_key_pem: str
+    public_key_sha256: str = ""
     valid_from_utc: str
     valid_until_utc: str
+    registered_by: str = "system"
+    registered_at_utc: str = ""
+    is_active: bool = True
     revoked: bool = False
     revoked_at: str | None = None
     revoke_reason: str | None = None
+    revoked_by: str | None = None
 
 
 class EvidenceVerificationResult(BaseModel):
@@ -258,7 +264,7 @@ class ConsentChallenge(BaseModel):
 
 
 class SignedConsentRecord(BaseModel):
-    """Signed consent credential containing biometric SHA-256 commitment (raw vector AES-GCM encrypted server-side)."""
+    """Signed consent credential binding biometric commitment, challenge hash & assurance level."""
 
     consent_id: str
     voice_id: str
@@ -267,6 +273,10 @@ class SignedConsentRecord(BaseModel):
     voiceprint_sha256: str
     challenge_audio_sha256: str | None = None
     biometric_storage_mode: str = "aes_256_gcm_encrypted"
+    anti_spoof_checked: bool = False
+    anti_spoof_synthetic_probability: float | None = None
+    identity_assurance_level: str = "L0_enrollment_only"
+    independent_identity_ref: str | None = None
     scope: ConsentScope
     issued_at: float
     signature: str

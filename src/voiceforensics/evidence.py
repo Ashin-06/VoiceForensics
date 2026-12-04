@@ -8,8 +8,13 @@ import json
 import os
 import threading
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
 
+import duckdb
 import numpy as np
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -33,7 +38,11 @@ def _resolve_tool_version() -> str:
     try:
         return importlib.metadata.version("voiceforensics")
     except importlib.metadata.PackageNotFoundError:
-        return "5.1.0"
+        return "5.2.0"
+
+
+def _pub_fingerprint(public_key_pem: str) -> str:
+    return f"sha256:{hashlib.sha256(public_key_pem.strip().encode('utf-8')).hexdigest()}"
 
 
 def _compute_event_hash(
@@ -126,11 +135,83 @@ def verify_self_signed_integrity_only(chain: VoiceEvidenceChain) -> EvidenceVeri
 
 
 class TrustedSignerRegistry:
-    """Authoritative registry of trusted Ed25519 forensic signers, key validity windows & revocations (VF-39)."""
+    """Durable DuckDB registry of trusted Ed25519 signers, immutable IDs & auditable key rotation (VF-39/41/42)."""
 
-    def __init__(self) -> None:
+    def __init__(self, db_path: str | Path = ":memory:") -> None:
+        self.db_path = str(db_path)
+        self._is_memory = self.db_path == ":memory:"
         self._lock = threading.Lock()
-        self._signers: dict[str, TrustedSigner] = {}
+        if not self._is_memory:
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._mem_conn = duckdb.connect(":memory:") if self._is_memory else None
+        self._init_schema()
+
+    @contextmanager
+    def _conn(self) -> Iterator[duckdb.DuckDBPyConnection]:
+        if self._mem_conn is not None:
+            yield self._mem_conn
+        else:
+            con = duckdb.connect(self.db_path)
+            try:
+                yield con
+            finally:
+                con.close()
+
+    def _init_schema(self) -> None:
+        with self._lock, self._conn() as con:
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS trusted_signers (
+                    signer_id VARCHAR NOT NULL,
+                    key_id VARCHAR NOT NULL,
+                    organization VARCHAR NOT NULL,
+                    public_key_pem VARCHAR NOT NULL,
+                    public_key_sha256 VARCHAR NOT NULL,
+                    valid_from_utc VARCHAR NOT NULL,
+                    valid_until_utc VARCHAR NOT NULL,
+                    registered_by VARCHAR NOT NULL,
+                    registered_at_utc VARCHAR NOT NULL,
+                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                    revoked BOOLEAN NOT NULL DEFAULT FALSE,
+                    revoked_at VARCHAR,
+                    revoke_reason VARCHAR,
+                    revoked_by VARCHAR,
+                    PRIMARY KEY (signer_id, key_id)
+                )
+                """
+            )
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS signer_audit_events (
+                    event_id VARCHAR PRIMARY KEY,
+                    signer_id VARCHAR NOT NULL,
+                    key_id VARCHAR NOT NULL,
+                    action VARCHAR NOT NULL,
+                    actor VARCHAR NOT NULL,
+                    reason VARCHAR NOT NULL,
+                    public_key_sha256 VARCHAR NOT NULL,
+                    timestamp_utc VARCHAR NOT NULL
+                )
+                """
+            )
+
+    def _row_to_signer(self, r: tuple[Any, ...]) -> TrustedSigner:
+        return TrustedSigner(
+            signer_id=str(r[0]),
+            key_id=str(r[1]),
+            organization=str(r[2]),
+            public_key_pem=str(r[3]),
+            public_key_sha256=str(r[4]),
+            valid_from_utc=str(r[5]),
+            valid_until_utc=str(r[6]),
+            registered_by=str(r[7]),
+            registered_at_utc=str(r[8]),
+            is_active=bool(r[9]),
+            revoked=bool(r[10]),
+            revoked_at=str(r[11]) if r[11] is not None else None,
+            revoke_reason=str(r[12]) if r[12] is not None else None,
+            revoked_by=str(r[13]) if r[13] is not None else None,
+        )
 
     def register_signer(
         self,
@@ -139,40 +220,212 @@ class TrustedSignerRegistry:
         public_key_pem: str,
         valid_from_utc: str | None = None,
         valid_until_utc: str | None = None,
+        *,
+        registered_by: str = "system",
+        key_id: str = "k1",
+        exist_ok_same_key: bool = False,
     ) -> TrustedSigner:
+        """Register a new immutable signer_id; rejects silent overwrites (use rotate_signer_key instead)."""
         now = datetime.now(UTC)
+        now_iso = now.isoformat()
         vf = valid_from_utc or (now - timedelta(minutes=5)).isoformat()
         vu = valid_until_utc or (now + timedelta(days=365)).isoformat()
-        signer = TrustedSigner(
+        fp = _pub_fingerprint(public_key_pem)
+
+        with self._lock, self._conn() as con:
+            existing = con.execute(
+                """
+                SELECT signer_id, key_id, organization, public_key_pem, public_key_sha256,
+                       valid_from_utc, valid_until_utc, registered_by, registered_at_utc,
+                       is_active, revoked, revoked_at, revoke_reason, revoked_by
+                FROM trusted_signers WHERE signer_id = ?
+                ORDER BY registered_at_utc DESC LIMIT 1
+                """,
+                [signer_id],
+            ).fetchone()
+            if existing is not None:
+                ex_signer = self._row_to_signer(existing)
+                if exist_ok_same_key and ex_signer.public_key_sha256 == fp and not ex_signer.revoked:
+                    return ex_signer
+                raise ValueError(
+                    f"Signer '{signer_id}' already registered (immutable identity); use rotate_signer_key() to rotate keys."
+                )
+
+            con.execute(
+                """
+                INSERT INTO trusted_signers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, FALSE, NULL, NULL, NULL)
+                """,
+                [signer_id, key_id, organization, public_key_pem, fp, vf, vu, registered_by, now_iso],
+            )
+            con.execute(
+                "INSERT INTO signer_audit_events VALUES (?, ?, ?, 'register', ?, 'initial_registration', ?, ?)",
+                [f"sae-{uuid.uuid4().hex[:10]}", signer_id, key_id, registered_by, fp, now_iso],
+            )
+        return TrustedSigner(
             signer_id=signer_id,
+            key_id=key_id,
             organization=organization,
             public_key_pem=public_key_pem,
+            public_key_sha256=fp,
             valid_from_utc=vf,
             valid_until_utc=vu,
+            registered_by=registered_by,
+            registered_at_utc=now_iso,
         )
-        with self._lock:
-            self._signers[signer_id] = signer
-        return signer
 
-    def revoke_signer(self, signer_id: str, reason: str = "key_compromised") -> bool:
-        ts = datetime.now(UTC).isoformat()
-        with self._lock:
-            s = self._signers.get(signer_id)
-            if s is None:
-                return False
-            self._signers[signer_id] = s.model_copy(
-                update={"revoked": True, "revoked_at": ts, "revoke_reason": reason}
+    def rotate_signer_key(
+        self,
+        signer_id: str,
+        new_public_key_pem: str,
+        *,
+        rotated_by: str = "admin",
+        reason: str = "scheduled_rotation",
+        new_key_id: str | None = None,
+        valid_from_utc: str | None = None,
+        valid_until_utc: str | None = None,
+    ) -> TrustedSigner:
+        """Explicit auditable key rotation preserving old non-revoked keys for historical verification (VF-42)."""
+        now = datetime.now(UTC)
+        now_iso = now.isoformat()
+        vf = valid_from_utc or (now - timedelta(minutes=5)).isoformat()
+        vu = valid_until_utc or (now + timedelta(days=365)).isoformat()
+        fp = _pub_fingerprint(new_public_key_pem)
+
+        with self._lock, self._conn() as con:
+            cur = con.execute(
+                "SELECT organization, COUNT(*) OVER () AS cnt FROM trusted_signers WHERE signer_id = ? LIMIT 1",
+                [signer_id],
+            ).fetchone()
+            if cur is None:
+                raise KeyError(f"Unknown signer_id '{signer_id}'; register signer before rotating key.")
+            org = str(cur[0])
+            cnt = int(cur[1])
+            kid = new_key_id or f"k{cnt + 1}"
+            con.execute(
+                "UPDATE trusted_signers SET is_active = FALSE WHERE signer_id = ? AND is_active = TRUE",
+                [signer_id],
             )
+            con.execute(
+                "INSERT INTO trusted_signers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, FALSE, NULL, NULL, NULL)",
+                [signer_id, kid, org, new_public_key_pem, fp, vf, vu, rotated_by, now_iso],
+            )
+            con.execute(
+                "INSERT INTO signer_audit_events VALUES (?, ?, ?, 'rotate', ?, ?, ?, ?)",
+                [f"sae-{uuid.uuid4().hex[:10]}", signer_id, kid, rotated_by, reason, fp, now_iso],
+            )
+        return TrustedSigner(
+            signer_id=signer_id,
+            key_id=kid,
+            organization=org,
+            public_key_pem=new_public_key_pem,
+            public_key_sha256=fp,
+            valid_from_utc=vf,
+            valid_until_utc=vu,
+            registered_by=rotated_by,
+            registered_at_utc=now_iso,
+        )
+
+    def revoke_signer(
+        self,
+        signer_id: str,
+        reason: str = "key_compromised",
+        *,
+        revoked_by: str = "admin",
+        key_id: str | None = None,
+    ) -> bool:
+        ts = datetime.now(UTC).isoformat()
+        with self._lock, self._conn() as con:
+            if key_id is not None:
+                rows = con.execute(
+                    "SELECT key_id, public_key_sha256 FROM trusted_signers WHERE signer_id = ? AND key_id = ?",
+                    [signer_id, key_id],
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT key_id, public_key_sha256 FROM trusted_signers WHERE signer_id = ? AND revoked = FALSE",
+                    [signer_id],
+                ).fetchall()
+                if not rows:
+                    rows = con.execute(
+                        "SELECT key_id, public_key_sha256 FROM trusted_signers WHERE signer_id = ?",
+                        [signer_id],
+                    ).fetchall()
+            if not rows:
+                return False
+            if key_id is not None:
+                con.execute(
+                    "UPDATE trusted_signers SET is_active = FALSE, revoked = TRUE, revoked_at = ?, revoke_reason = ?, revoked_by = ? WHERE signer_id = ? AND key_id = ?",
+                    [ts, reason, revoked_by, signer_id, key_id],
+                )
+            else:
+                con.execute(
+                    "UPDATE trusted_signers SET is_active = FALSE, revoked = TRUE, revoked_at = ?, revoke_reason = ?, revoked_by = ? WHERE signer_id = ?",
+                    [ts, reason, revoked_by, signer_id],
+                )
+            for r_kid, r_fp in rows:
+                con.execute(
+                    "INSERT INTO signer_audit_events VALUES (?, ?, ?, 'revoke', ?, ?, ?, ?)",
+                    [f"sae-{uuid.uuid4().hex[:10]}", signer_id, str(r_kid), revoked_by, reason, str(r_fp), ts],
+                )
             return True
 
     def get_signer(self, signer_id: str) -> TrustedSigner | None:
-        with self._lock:
-            return self._signers.get(signer_id)
+        with self._lock, self._conn() as con:
+            row = con.execute(
+                """
+                SELECT signer_id, key_id, organization, public_key_pem, public_key_sha256,
+                       valid_from_utc, valid_until_utc, registered_by, registered_at_utc,
+                       is_active, revoked, revoked_at, revoke_reason, revoked_by
+                FROM trusted_signers WHERE signer_id = ?
+                ORDER BY is_active DESC, registered_at_utc DESC LIMIT 1
+                """,
+                [signer_id],
+            ).fetchone()
+        return self._row_to_signer(row) if row is not None else None
+
+    def get_signer_keys(self, signer_id: str) -> list[TrustedSigner]:
+        with self._lock, self._conn() as con:
+            rows = con.execute(
+                """
+                SELECT signer_id, key_id, organization, public_key_pem, public_key_sha256,
+                       valid_from_utc, valid_until_utc, registered_by, registered_at_utc,
+                       is_active, revoked, revoked_at, revoke_reason, revoked_by
+                FROM trusted_signers WHERE signer_id = ?
+                ORDER BY registered_at_utc ASC
+                """,
+                [signer_id],
+            ).fetchall()
+        return [self._row_to_signer(r) for r in rows]
+
+    def list_audit_events(self, signer_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock, self._conn() as con:
+            if signer_id is not None:
+                rows = con.execute(
+                    "SELECT event_id, signer_id, key_id, action, actor, reason, public_key_sha256, timestamp_utc FROM signer_audit_events WHERE signer_id = ? ORDER BY timestamp_utc ASC",
+                    [signer_id],
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT event_id, signer_id, key_id, action, actor, reason, public_key_sha256, timestamp_utc FROM signer_audit_events ORDER BY timestamp_utc ASC"
+                ).fetchall()
+        return [
+            {
+                "event_id": str(r[0]),
+                "signer_id": str(r[1]),
+                "key_id": str(r[2]),
+                "action": str(r[3]),
+                "actor": str(r[4]),
+                "reason": str(r[5]),
+                "public_key_sha256": str(r[6]),
+                "timestamp_utc": str(r[7]),
+            }
+            for r in rows
+        ]
 
     def verify_chain(self, chain: VoiceEvidenceChain) -> EvidenceVerificationResult:
-        """Verify hash-linked chain strictly against a registered, non-revoked, in-window signer."""
-        signer = self.get_signer(chain.signer_id)
-        if signer is None:
+        """Verify hash-linked chain strictly against registered key(s), validity window & revocation."""
+        keys = self.get_signer_keys(chain.signer_id)
+        if not keys:
             intact, _ = _verify_events_and_sig(chain, chain.public_key_pem)
             return EvidenceVerificationResult(
                 cryptographically_intact=intact,
@@ -183,31 +436,39 @@ class TrustedSignerRegistry:
                 reasons=[f"UNREGISTERED_SIGNER:{chain.signer_id}"],
             )
 
-        intact, reasons = _verify_events_and_sig(chain, signer.public_key_pem)
+        chain_fp = _pub_fingerprint(chain.public_key_pem)
+        matched = next((k for k in keys if k.public_key_sha256 == chain_fp), keys[-1])
+        intact, reasons = _verify_events_and_sig(chain, matched.public_key_pem)
         try:
             signed_dt = datetime.fromisoformat(chain.timestamp_utc)
-            vf_dt = datetime.fromisoformat(signer.valid_from_utc)
-            vu_dt = datetime.fromisoformat(signer.valid_until_utc)
+            vf_dt = datetime.fromisoformat(matched.valid_from_utc)
+            vu_dt = datetime.fromisoformat(matched.valid_until_utc)
             in_window = vf_dt <= signed_dt <= vu_dt
         except ValueError:
             in_window = False
         if not in_window:
             reasons.append("SIGNING_TIMESTAMP_OUTSIDE_KEY_VALIDITY_WINDOW")
-        if signer.revoked:
-            reasons.append(f"SIGNER_REVOKED:{signer.revoke_reason or 'revoked'}")
+        if matched.revoked:
+            reasons.append(f"SIGNER_REVOKED:{matched.revoke_reason or 'revoked'}")
 
-        trusted = (not signer.revoked) and in_window
+        trusted = (not matched.revoked) and in_window
         valid = intact and trusted
         return EvidenceVerificationResult(
             cryptographically_intact=intact,
             signer_trusted=trusted,
             valid=valid,
-            signer_id=signer.signer_id,
-            signer_revoked=signer.revoked,
+            signer_id=matched.signer_id,
+            signer_revoked=matched.revoked,
             key_valid_at_signing_time=in_window,
             verification_mode="trusted_signer_registry",
             reasons=reasons,
         )
+
+    def close(self) -> None:
+        with self._lock:
+            if self._mem_conn is not None:
+                self._mem_conn.close()
+                self._mem_conn = None
 
 
 class VoiceEvidencePackager:

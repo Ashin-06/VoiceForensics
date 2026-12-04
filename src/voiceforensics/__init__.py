@@ -9,6 +9,11 @@ from voiceforensics.evidence import (
     verify_self_signed_integrity_only,
 )
 from voiceforensics.forensics.analyzer import VoiceForensicAnalyzer
+from voiceforensics.forensics.external_eval import (
+    ExternalDatasetEvaluator,
+    ExternalEvalSample,
+    ExternalEvaluationReport,
+)
 from voiceforensics.models import (
     CloneRequest,
     ConsentDecision,
@@ -23,6 +28,7 @@ from voiceforensics.output_security.tts_sanitizer import (
 )
 from voiceforensics.provenance.laundering import ProvenanceLaunderingLab
 from voiceforensics.provenance.timeline import (
+    EvidenceTrustStatus,
     ManipulationTimelineEvent,
     ProvenanceStageNode,
     VoiceInvestigationReport,
@@ -36,13 +42,17 @@ from voiceforensics.provenance.watermark import (
 from voiceforensics.sidechannel.traffic_lab import TrafficSideChannelLab
 from voiceforensics.silence_exploit.silence_guard import SilenceHallucinationGuard
 
-__version__ = "5.1.0"
+__version__ = "5.2.0"
 
 __all__ = [
     "CloneRequest",
     "ConsentDecision",
     "ConsentGuard",
+    "EvidenceTrustStatus",
     "EvidenceVerificationResult",
+    "ExternalDatasetEvaluator",
+    "ExternalEvalSample",
+    "ExternalEvaluationReport",
     "ForensicEvidenceReport",
     "ManipulationTimelineEvent",
     "ProvenanceLaunderingLab",

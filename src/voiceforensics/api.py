@@ -144,6 +144,15 @@ class RegisterSignerReq(BaseModel):
     valid_until_utc: str | None = None
 
 
+class RotateSignerReq(BaseModel):
+    signer_id: str = Field(..., min_length=1, max_length=64)
+    new_public_key_pem: str = Field(..., min_length=32, max_length=2048)
+    reason: str = Field(default="scheduled_rotation", min_length=1, max_length=256)
+    new_key_id: str | None = None
+    valid_from_utc: str | None = None
+    valid_until_utc: str | None = None
+
+
 class RevokeSignerReq(BaseModel):
     signer_id: str = Field(..., min_length=1, max_length=64)
     reason: str = Field(default="key_compromised", min_length=1, max_length=256)
@@ -190,7 +199,7 @@ def create_app(
         if missing:
             raise RuntimeError(f"Production mode startup blocked — missing persisted config: {', '.join(missing)}")
 
-    app = FastAPI(title="VoiceForensics & ProvenanceLab Production API", version="5.1.0")
+    app = FastAPI(title="VoiceForensics & ProvenanceLab Production API", version="5.2.0")
     _register_exception_handlers(app)
 
     resolved_token = api_token or env_tok or secrets.token_urlsafe(24)
@@ -202,11 +211,15 @@ def create_app(
             auth_map[cid] = (tok, set(perms))
 
     analyzer = VoiceForensicAnalyzer()
-    registry = signer_registry or TrustedSignerRegistry()
+    signer_db = (
+        ":memory:" if str(db_path) == ":memory:" else str(Path(db_path).with_suffix(".signers.duckdb"))
+    )
+    registry = signer_registry or TrustedSignerRegistry(db_path=signer_db)
     registry.register_signer(
         signer_id=analyzer.packager.signer_id,
         organization="VoiceForensics Local Server",
         public_key_pem=analyzer.packager.public_key_pem,
+        exist_ok_same_key=True,
     )
     sanitizer = TTSOutputSanitizer()
     silence_guard = SilenceHallucinationGuard()
@@ -240,7 +253,7 @@ def create_app(
 
     @app.get("/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "service": "voiceforensics", "version": "5.1.0"}
+        return {"status": "ok", "service": "voiceforensics", "version": "5.2.0"}
 
     @app.post("/api/forensics/analyze")
     async def analyze_upload(
@@ -254,23 +267,46 @@ def create_app(
     @app.post("/api/signers/register")
     def signers_register(
         req: RegisterSignerReq,
-        _caller: str = Depends(require_permission("forensics_admin", "signers_register")),
+        caller: str = Depends(require_permission("forensics_admin", "signers_register")),
     ) -> dict[str, object]:
-        s = registry.register_signer(
-            signer_id=req.signer_id,
-            organization=req.organization,
-            public_key_pem=req.public_key_pem,
-            valid_from_utc=req.valid_from_utc,
-            valid_until_utc=req.valid_until_utc,
-        )
-        return s.model_dump(mode="json")
+        try:
+            s = registry.register_signer(
+                signer_id=req.signer_id,
+                organization=req.organization,
+                public_key_pem=req.public_key_pem,
+                valid_from_utc=req.valid_from_utc,
+                valid_until_utc=req.valid_until_utc,
+                registered_by=caller,
+            )
+            return s.model_dump(mode="json")
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/signers/rotate")
+    def signers_rotate(
+        req: RotateSignerReq,
+        caller: str = Depends(require_permission("forensics_admin", "signers_rotate")),
+    ) -> dict[str, object]:
+        try:
+            s = registry.rotate_signer_key(
+                signer_id=req.signer_id,
+                new_public_key_pem=req.new_public_key_pem,
+                rotated_by=caller,
+                reason=req.reason,
+                new_key_id=req.new_key_id,
+                valid_from_utc=req.valid_from_utc,
+                valid_until_utc=req.valid_until_utc,
+            )
+            return s.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/signers/revoke")
     def signers_revoke(
         req: RevokeSignerReq,
-        _caller: str = Depends(require_permission("forensics_admin", "signers_revoke")),
+        caller: str = Depends(require_permission("forensics_admin", "signers_revoke")),
     ) -> dict[str, object]:
-        ok = registry.revoke_signer(req.signer_id, reason=req.reason)
+        ok = registry.revoke_signer(req.signer_id, reason=req.reason, revoked_by=caller)
         if not ok:
             raise HTTPException(status_code=404, detail=f"Unknown signer_id: {req.signer_id}")
         return {"signer_id": req.signer_id, "revoked": True, "reason": req.reason}
@@ -405,7 +441,7 @@ def create_app(
 
 def create_sim_app() -> FastAPI:
     """Isolated Simulation & Demo FastAPI App for VoiceForensics (never mounted in production)."""
-    sim = FastAPI(title="VoiceForensics Simulation Sandbox API", version="5.1.0")
+    sim = FastAPI(title="VoiceForensics Simulation Sandbox API", version="5.2.0")
     _register_exception_handlers(sim)
     analyzer = VoiceForensicAnalyzer()
     launder_lab = ProvenanceLaunderingLab()
@@ -419,7 +455,7 @@ def create_sim_app() -> FastAPI:
 
     @sim.get("/health")
     def sim_health() -> dict[str, str]:
-        return {"status": "ok", "service": "voiceforensics-sim", "version": "5.1.0"}
+        return {"status": "ok", "service": "voiceforensics-sim", "version": "5.2.0"}
 
     @sim.post("/api/sim/forensics/demo")
     def sim_forensics_demo(mode: str = "spliced_hybrid") -> dict[str, object]:

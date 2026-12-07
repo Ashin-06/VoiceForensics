@@ -198,7 +198,7 @@ def test_all_non_health_routes_require_auth_and_server_transcribed_consent_vf36_
         consent_transcriber=lambda _a, _sr: spoken_holder["text"],
     )
     client = TestClient(app)
-    assert client.get("/health").json() == {"status": "ok", "service": "voiceforensics", "version": "5.7.0"}
+    assert client.get("/health").json() == {"status": "ok", "service": "voiceforensics", "version": "5.8.0"}
 
     for route in app.routes:
         if isinstance(route, APIRoute) and route.path.startswith("/api/"):
@@ -243,7 +243,7 @@ def test_all_non_health_routes_require_auth_and_server_transcribed_consent_vf36_
     assert rec_r.status_code == 200
     cid = json.loads(rec_r.text)["consent_id"]
     assert client.delete(f"/api/consent/{cid}/biometric", headers=hdr).json()["biometric_deleted"] is True
-    assert TestClient(create_sim_app()).get("/health").json()["version"] == "5.7.0"
+    assert TestClient(create_sim_app()).get("/health").json()["version"] == "5.8.0"
 
 
 def test_top_level_exports_investigator_html_and_consent_evidence(tmp_path) -> None:
@@ -258,7 +258,7 @@ def test_top_level_exports_investigator_html_and_consent_evidence(tmp_path) -> N
     )
     from voiceforensics.cli import app as cli_app
 
-    assert voiceforensics.__version__ == "5.7.0"
+    assert voiceforensics.__version__ == "5.8.0"
     sr = 16000
     spliced, _ = splice_audio(
         generate_natural_like_speech(2.0, sr, seed=5),

@@ -38,7 +38,7 @@ def _resolve_tool_version() -> str:
     try:
         return importlib.metadata.version("voiceforensics")
     except importlib.metadata.PackageNotFoundError:
-        return "5.7.0"
+        return "5.8.0"
 
 
 def _pub_fingerprint(public_key_pem: str) -> str:

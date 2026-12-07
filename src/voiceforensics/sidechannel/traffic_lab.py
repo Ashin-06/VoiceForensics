@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import numpy as np
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import GroupKFold, cross_val_score
@@ -86,7 +88,7 @@ class TrafficSideChannelLab:
 
         for cls_idx, cname in enumerate(class_names):
             spec = _RESPONSE_ARCHETYPES[cname]
-            lo_f, hi_f = spec["frames"]  # type: ignore[misc]
+            lo_f, hi_f = cast("tuple[int, int]", spec["frames"])
             mean_b = float(spec["mean_bytes"])  # type: ignore[arg-type]
             std_b = float(spec["std_bytes"])  # type: ignore[arg-type]
             burst = float(spec["burst_idx"])  # type: ignore[arg-type]

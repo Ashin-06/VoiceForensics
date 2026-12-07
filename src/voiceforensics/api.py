@@ -26,6 +26,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from voiceforensics._ct import ct_eq
+from voiceforensics._obs import install_observability
 from voiceforensics.audio_io import (
     generate_natural_like_speech,
     generate_synthetic_like_speech,
@@ -56,6 +57,7 @@ from voiceforensics.silence_exploit.silence_guard import (
 WEB_INDEX = Path(__file__).parent / "web" / "index.html"
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 ALL_VF_PERMISSIONS = {
+    "metrics",
     "forensics",
     "forensics_admin",
     "tts_security",
@@ -292,6 +294,8 @@ def create_app(
         if len(data) > MAX_UPLOAD_BYTES:
             raise HTTPException(status_code=413, detail=f"Audio upload exceeds {MAX_UPLOAD_BYTES} bytes.")
         return data
+
+    install_observability(app, [Depends(require_permission("metrics", "metrics"))])
 
     @app.get("/health")
     def health() -> dict[str, str]:

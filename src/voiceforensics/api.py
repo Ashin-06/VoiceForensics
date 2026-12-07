@@ -242,6 +242,7 @@ def create_app(
                 cons_id, provider=prov, application=app_name, consumer_secret=hmac_sec
             )
     limiter = RateLimiter(max_requests=rate_limit_per_min, window_seconds=60.0, trust_proxy=trust_proxy)
+    auth_failures = RateLimiter(max_requests=10, window_seconds=60.0, trust_proxy=trust_proxy)  # 401s per client IP
 
     def require_permission(perm: str, route_tag: str):
         def _dep(
@@ -258,6 +259,7 @@ def create_app(
                     if perm not in perms:
                         raise HTTPException(status_code=403, detail=f"Forbidden: caller '{cid}' lacks '{perm}'.")
                     return cid
+            auth_failures.check(f"authfail:{auth_failures.resolve_key(request)}")
             raise HTTPException(status_code=401, detail="Unauthorized: invalid credentials.")
 
         return _dep

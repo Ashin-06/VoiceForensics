@@ -65,3 +65,12 @@ uv run voiceforensics serve --sim --port 8003  # Isolated simulation sandbox UI
 
 ## Related Repositories
 - **[VoiceSentinel](https://github.com/Ashin-06/VoiceSentinel)** · **[IndicVoiceSec](https://github.com/Ashin-06/IndicVoiceSec)**
+
+## Docker
+
+```bash
+docker build -t voiceforensics .
+docker run -p 8003:8003 -e VOICEFORENSICS_ENV=production ... voiceforensics
+```
+
+Production mode refuses to start without its required secrets (see the API section). Failed logins are limited to 10 per minute per client IP.

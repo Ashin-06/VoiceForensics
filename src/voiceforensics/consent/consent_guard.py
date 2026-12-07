@@ -23,6 +23,7 @@ import librosa
 import numpy as np
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from voiceforensics._ct import ct_eq
 from voiceforensics.models import (
     CloneRequest,
     ConsentChallenge,
@@ -975,7 +976,7 @@ class ConsentGuard:
                 consumer_secret=consumer_secret,
                 timestamp_utc=receipt_timestamp_utc,
             )["receipt_signature"]
-            if not hmac.compare_digest(expected, receipt_signature):
+            if not ct_eq(expected, receipt_signature):
                 raise PermissionError("INVALID_CONSUMER_ACK_RECEIPT: HMAC signature verification failed.")
 
             dup = con.execute(
@@ -1249,7 +1250,7 @@ class ConsentGuard:
                 rev_ev = item.get("revocation_event_id", f"rev-sync-{uuid.uuid4().hex[:8]}")
                 if verify_signatures:
                     expected = self._sign_revocation(cid, ts, rsn, rby)
-                    if not hmac.compare_digest(expected, item.get("signature", "")):
+                    if not ct_eq(expected, item.get("signature", "")):
                         continue
                 exists = con.execute("SELECT 1 FROM consent_revocations WHERE consent_id = ?", [cid]).fetchone()
                 if exists is None:
@@ -1338,7 +1339,7 @@ class ConsentGuard:
             identity_assurance_level=record.identity_assurance_level,
             independent_identity_ref=record.independent_identity_ref,
         )
-        if not hmac.compare_digest(expected_sig, record.signature):
+        if not ct_eq(expected_sig, record.signature):
             violated.append("INVALID_CONSENT_SIGNATURE")
 
         if request.consent_id != record.consent_id or request.voice_id != record.voice_id:
@@ -1369,7 +1370,7 @@ class ConsentGuard:
             violated.append("UNKNOWN_OR_DELETED_BIOMETRIC_RECORD")
         else:
             stored_emb, stored_hash = vp_entry
-            if not hmac.compare_digest(stored_hash, record.voiceprint_sha256):
+            if not ct_eq(stored_hash, record.voiceprint_sha256):
                 violated.append("VOICEPRINT_COMMITMENT_MISMATCH")
             elif candidate_reference_audio is None:
                 if self.require_biometric:

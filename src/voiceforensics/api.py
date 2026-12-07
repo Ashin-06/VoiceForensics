@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 import json
 import os
 import secrets
@@ -26,6 +25,7 @@ from fastapi import (
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from voiceforensics._ct import ct_eq
 from voiceforensics.audio_io import (
     generate_natural_like_speech,
     generate_synthetic_like_speech,
@@ -253,7 +253,7 @@ def create_app(
             if not tok:
                 raise HTTPException(status_code=401, detail="Unauthorized: X-API-Token or X-Admin-Token required.")
             for cid, (expected_tok, perms) in auth_map.items():
-                if hmac.compare_digest(tok, expected_tok):
+                if ct_eq(tok, expected_tok):
                     limiter.check(f"{route_tag}:{limiter.resolve_key(request, caller_id=cid)}")
                     if perm not in perms:
                         raise HTTPException(status_code=403, detail=f"Forbidden: caller '{cid}' lacks '{perm}'.")
@@ -272,11 +272,11 @@ def create_app(
             if not tok:
                 raise HTTPException(status_code=401, detail="Unauthorized: consumer bearer token required.")
             for cons_id, expected_tok in consumer_auth_map.items():
-                if hmac.compare_digest(tok, expected_tok):
+                if ct_eq(tok, expected_tok):
                     limiter.check(f"{route_tag}:{limiter.resolve_key(request, caller_id=cons_id)}")
                     return cons_id
             for cid, (expected_tok, _perms) in auth_map.items():
-                if hmac.compare_digest(tok, expected_tok):
+                if ct_eq(tok, expected_tok):
                     raise HTTPException(
                         status_code=403,
                         detail=f"Forbidden: caller '{cid}' is not an authenticated downstream consumer principal.",

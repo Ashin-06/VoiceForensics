@@ -38,7 +38,7 @@ def _resolve_vf_version() -> str:
     try:
         return importlib.metadata.version("voiceforensics")
     except importlib.metadata.PackageNotFoundError:
-        return "5.7.0"
+        return "5.8.0"
 
 
 def _redact_text(text: str) -> str:
@@ -79,6 +79,13 @@ class ManipulationTimelineEvent(BaseModel):
     detail: str
 
 
+_ULTRASONIC_NOT_SCREENED: dict[str, object] = {
+    "status": "not_evaluated",
+    "evaluated": False,
+    "reason": "No wideband (>=44.1 kHz) original capture supplied.",
+}
+
+
 class VoiceInvestigationReport(BaseModel):
     """Unified forensic investigation dossier bundling analysis, timeline, graph, and trust status."""
 
@@ -100,6 +107,7 @@ class VoiceInvestigationReport(BaseModel):
     evidence_chain: VoiceEvidenceChain
     signer_trusted: bool = False
     trust_status: EvidenceTrustStatus
+    ultrasonic_injection: dict[str, object] = Field(default_factory=lambda: dict(_ULTRASONIC_NOT_SCREENED))
     disclaimer: str = _NON_FORENSIC_DISCLAIMER
 
 
@@ -128,6 +136,8 @@ class VoiceInvestigator:
         transcript_hint: str | None = None,
         watermark_secret: str | None = None,
         watermark_content_id: str = "default",
+        wideband_audio: np.ndarray | None = None,
+        wideband_sr: int | None = None,
     ) -> VoiceInvestigationReport:
         """Analyze audio end-to-end and return a provenance-linked VoiceInvestigationReport."""
         report = self.analyzer.analyze_with_abstention(audio, sr, original_bytes=original_bytes)
@@ -357,6 +367,11 @@ class VoiceInvestigator:
             verdict = "AUTHENTIC_LIKELY"
 
         timeline.sort(key=lambda e: (e.start_s, e.end_s))
+        ultrasonic: dict[str, object] | None = None
+        if wideband_audio is not None and wideband_sr:
+            from voiceforensics.forensics.inaudible import detect_inaudible_injection
+
+            ultrasonic = detect_inaudible_injection(wideband_audio, int(wideband_sr)).summary()
         return VoiceInvestigationReport(
             investigation_id=f"inv-{uuid.uuid4().hex[:10]}",
             tool_version=_resolve_vf_version(),
@@ -375,6 +390,7 @@ class VoiceInvestigator:
             manipulation_timeline=timeline,
             evidence_chain=chain,
             signer_trusted=trust_status.signer_trusted,
+            ultrasonic_injection=ultrasonic or dict(_ULTRASONIC_NOT_SCREENED),
             trust_status=trust_status,
         )
 

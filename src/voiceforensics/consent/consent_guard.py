@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import hmac
 import json
@@ -78,14 +79,25 @@ def _norm_tokens(text: str) -> list[str]:
 
 
 def _phrase_matches(transcribed: str, expected: str) -> bool:
+    """Challenge tokens (after "code") must appear verbatim, contiguous and in order; the boilerplate
+    before them tolerates small ASR slips but must still be in order (VF-07)."""
     t_toks = _norm_tokens(transcribed)
     e_toks = _norm_tokens(expected)
     if not e_toks or not t_toks:
         return False
     if t_toks == e_toks:
         return True
-    matched = sum(1 for tok in e_toks if tok in t_toks)
-    return (matched / len(e_toks)) >= 0.85
+    cut = e_toks.index("code") + 1 if "code" in e_toks else 0
+    critical = e_toks[cut:] or e_toks
+    # ponytail: exact token match; add explicit ASR digit/word substitutions here if real ASR needs them.
+    starts = [i for i in range(len(t_toks) - len(critical) + 1) if t_toks[i : i + len(critical)] == critical]
+    if not starts:
+        return False
+    prefix = e_toks[:cut]
+    if not prefix:
+        return True
+    blocks = difflib.SequenceMatcher(a=prefix, b=t_toks[: starts[-1]], autojunk=False).get_matching_blocks()
+    return sum(b.size for b in blocks) / len(prefix) >= 0.8  # one ASR slip in the 6-word boilerplate
 
 
 def sign_revocation_ack_receipt(
@@ -269,6 +281,8 @@ class ConsentGuard:
                 )
                 """
             )
+            con.execute("ALTER TABLE revocation_outbox ADD COLUMN IF NOT EXISTS lease_owner VARCHAR")
+            con.execute("ALTER TABLE revocation_outbox ADD COLUMN IF NOT EXISTS lease_until DOUBLE")
             con.execute(
                 """
                 CREATE TABLE IF NOT EXISTS revocation_acknowledgments (
@@ -844,23 +858,32 @@ class ConsentGuard:
         max_attempts: int = 3,
         base_backoff_s: float = 1.0,
         now: float | None = None,
+        lease_s: float = 60.0,
     ) -> dict[str, object]:
         """Deliver queued revocations with backoff & separate delivery vs acknowledgment tracking (VF-53)."""
         now_epoch = float(now if now is not None else time.time())
         ts = datetime.now(UTC).isoformat()
+        lease_owner = uuid.uuid4().hex
         with self._lock, self._conn() as con:
+            # Claim due rows atomically (-> PROCESSING with a lease) so two dispatchers never deliver the same
+            # event; a crashed dispatcher's lease expires and the row is reclaimed (VF-02).
             sql = """
                 SELECT outbox_id, consent_id, revocation_event_id, consumer_id, attempt_count, status
                 FROM revocation_outbox
-                WHERE status IN ('PENDING', 'RETRY_SCHEDULED')
-                  AND next_retry_at <= ?
+                WHERE ((status IN ('PENDING', 'RETRY_SCHEDULED') AND next_retry_at <= ?)
+                       OR (status = 'PROCESSING' AND lease_until <= ?))
                   AND attempt_count < ?
             """
-            params: list[object] = [now_epoch, max_attempts]
+            params: list[object] = [now_epoch, now_epoch, max_attempts]
             if consent_id is not None:
                 sql += " AND consent_id = ?"
                 params.append(consent_id)
             due = con.execute(sql, params).fetchall()
+            for row in due:
+                con.execute(
+                    "UPDATE revocation_outbox SET status = 'PROCESSING', lease_owner = ?, lease_until = ? WHERE outbox_id = ?",
+                    [lease_owner, now_epoch + lease_s, row[0]],
+                )
 
         delivered = 0
         rescheduled = 0
@@ -885,8 +908,8 @@ class ConsentGuard:
             with self._lock, self._conn() as con:
                 if ok:
                     con.execute(
-                        "UPDATE revocation_outbox SET status = 'DELIVERED', attempt_count = ?, last_attempt_at = ?, last_error = NULL WHERE outbox_id = ?",
-                        [new_attempts, ts, obx_id],
+                        "UPDATE revocation_outbox SET status = 'DELIVERED', attempt_count = ?, last_attempt_at = ?, last_error = NULL WHERE outbox_id = ? AND lease_owner = ?",
+                        [new_attempts, ts, obx_id, lease_owner],
                     )
                     con.execute(
                         "UPDATE consent_consumers SET revocation_dispatched_at = COALESCE(revocation_dispatched_at, ?) WHERE consent_id = ? AND consumer_id = ?",
@@ -895,15 +918,15 @@ class ConsentGuard:
                     delivered += 1
                 elif new_attempts >= max_attempts:
                     con.execute(
-                        "UPDATE revocation_outbox SET status = 'FAILED', attempt_count = ?, last_attempt_at = ?, last_error = ? WHERE outbox_id = ?",
-                        [new_attempts, ts, err_msg or "max_attempts_reached", obx_id],
+                        "UPDATE revocation_outbox SET status = 'FAILED', attempt_count = ?, last_attempt_at = ?, last_error = ? WHERE outbox_id = ? AND lease_owner = ?",
+                        [new_attempts, ts, err_msg or "max_attempts_reached", obx_id, lease_owner],
                     )
                     failed_perm += 1
                 else:
                     delay = base_backoff_s * (2 ** (new_attempts - 1))
                     con.execute(
-                        "UPDATE revocation_outbox SET status = 'RETRY_SCHEDULED', attempt_count = ?, next_retry_at = ?, last_attempt_at = ?, last_error = ? WHERE outbox_id = ?",
-                        [new_attempts, now_epoch + delay, ts, err_msg or "delivery_failed", obx_id],
+                        "UPDATE revocation_outbox SET status = 'RETRY_SCHEDULED', attempt_count = ?, next_retry_at = ?, last_attempt_at = ?, last_error = ? WHERE outbox_id = ? AND lease_owner = ?",
+                        [new_attempts, now_epoch + delay, ts, err_msg or "delivery_failed", obx_id, lease_owner],
                     )
                     rescheduled += 1
         return {
@@ -1285,6 +1308,14 @@ class ConsentGuard:
             try:
                 c_row = con.execute("SELECT generations_used FROM consent_usage WHERE consent_id = ?", [consent_id]).fetchone()
                 c_used = int(c_row[0]) if c_row else 0
+                # Re-check revocation in the same locked transaction as the reservation: a revoke that lands
+                # after authorize_generation's early is_revoked() check must still win (VF-01 race).
+                rev = con.execute(
+                    "SELECT COUNT(*) FROM consent_revocations WHERE consent_id = ?", [consent_id]
+                ).fetchone()
+                if rev and int(rev[0]) > 0:
+                    con.execute("ROLLBACK")
+                    return False, c_used, "CONSENT_REVOKED"
                 if c_used >= max_generations:
                     con.execute("ROLLBACK")
                     return False, c_used, "MAX_GENERATIONS_EXCEEDED"
@@ -1403,7 +1434,7 @@ class ConsentGuard:
                 violated_checks=violated,
                 voiceprint_similarity=sim,
                 generations_used=used_now,
-                revoked=revoked,
+                revoked=revoked or err_code == "CONSENT_REVOKED",
             )
 
         if consumer_id:

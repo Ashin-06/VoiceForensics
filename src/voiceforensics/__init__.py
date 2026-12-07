@@ -63,7 +63,7 @@ from voiceforensics.provenance.workbench import export_interactive_workbench_htm
 from voiceforensics.sidechannel.traffic_lab import TrafficSideChannelLab
 from voiceforensics.silence_exploit.silence_guard import SilenceHallucinationGuard
 
-__version__ = "5.7.0"
+__version__ = "5.8.0"
 
 __all__ = [
     "CascadeStageKind",

@@ -73,4 +73,6 @@ docker build -t voiceforensics .
 docker run -p 8003:8003 -e VOICEFORENSICS_ENV=production ... voiceforensics
 ```
 
+Prebuilt images: `ghcr.io/ashin-06/voiceforensics:latest` (published on each `v*` tag). `GET /metrics` serves Prometheus counters (auth required); every response carries `X-Request-ID` and one JSON access-log line.
+
 Production mode refuses to start without its required secrets (see the API section). Failed logins are limited to 10 per minute per client IP.

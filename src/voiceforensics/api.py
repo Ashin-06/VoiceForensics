@@ -40,6 +40,7 @@ from voiceforensics.evidence import (
 )
 from voiceforensics.forensics.analyzer import VoiceForensicAnalyzer
 from voiceforensics.forensics.degradation import apply_g711_ulaw_8khz
+from voiceforensics.forensics.inaudible import detect_inaudible_injection
 from voiceforensics.models import (
     CloneRequest,
     EvidenceVerificationResult,
@@ -91,11 +92,11 @@ class RateLimiter:
         if self.trust_proxy:
             xff = request.headers.get("x-forwarded-for", "")
             if xff.strip():
-                return f"ip:{xff.split(',')[0].strip()}"
+                return f"ip:{xff.split(',')[-1].strip()}"  # last hop = added by our trusted proxy; earlier entries are client-controlled
         return f"ip:{request.client.host if request.client else 'unknown'}"
 
     def check(self, key: str) -> None:
-        now = time.time()
+        now = time.monotonic()  # immune to wall-clock jumps
         cutoff = now - self.window_seconds
         with self._lock:
             if len(self._hits) >= self.max_keys and key not in self._hits:
@@ -211,7 +212,7 @@ def create_app(
         if missing:
             raise RuntimeError(f"Production mode startup blocked — missing persisted config: {', '.join(missing)}")
 
-    app = FastAPI(title="VoiceForensics & ProvenanceLab Production API", version="5.7.0")
+    app = FastAPI(title="VoiceForensics & ProvenanceLab Production API", version="5.8.0")
     _register_exception_handlers(app)
 
     resolved_token = api_token or env_tok or secrets.token_urlsafe(24)
@@ -244,7 +245,7 @@ def create_app(
                 cons_id, provider=prov, application=app_name, consumer_secret=hmac_sec
             )
     limiter = RateLimiter(max_requests=rate_limit_per_min, window_seconds=60.0, trust_proxy=trust_proxy)
-    auth_failures = RateLimiter(max_requests=10, window_seconds=60.0, trust_proxy=trust_proxy)  # 401s per client IP
+    auth_failures = RateLimiter(max_requests=30, window_seconds=60.0, trust_proxy=trust_proxy)  # 401s per client IP
 
     def require_permission(perm: str, route_tag: str):
         def _dep(
@@ -299,7 +300,7 @@ def create_app(
 
     @app.get("/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "service": "voiceforensics", "version": "5.7.0"}
+        return {"status": "ok", "service": "voiceforensics", "version": "5.8.0"}
 
     @app.post("/api/forensics/analyze")
     async def analyze_upload(
@@ -309,6 +310,16 @@ def create_app(
         raw = await _read_bounded(file)
         audio, sr = load_audio(raw, target_sr=16000)
         return analyzer.analyze(audio, sr, original_bytes=raw).model_dump(mode="json")
+
+    @app.post("/api/forensics/inaudible")
+    async def inaudible_upload(
+        file: UploadFile = File(...),
+        _caller: str = Depends(require_permission("forensics", "forensics_inaudible")),
+    ) -> dict[str, object]:
+        """Screen the ORIGINAL upload (no resampling) for ultrasonic voice-command injection."""
+        raw = await _read_bounded(file)
+        audio, sr = load_audio(raw, target_sr=None)
+        return {"sample_rate": sr, **detect_inaudible_injection(audio, sr).summary()}
 
     @app.post("/api/signers/register")
     def signers_register(
@@ -539,7 +550,7 @@ def create_app(
 
 def create_sim_app() -> FastAPI:
     """Isolated Simulation & Demo FastAPI App for VoiceForensics (never mounted in production)."""
-    sim = FastAPI(title="VoiceForensics Simulation Sandbox API", version="5.7.0")
+    sim = FastAPI(title="VoiceForensics Simulation Sandbox API", version="5.8.0")
     _register_exception_handlers(sim)
     analyzer = VoiceForensicAnalyzer()
     launder_lab = ProvenanceLaunderingLab()
@@ -553,7 +564,7 @@ def create_sim_app() -> FastAPI:
 
     @sim.get("/health")
     def sim_health() -> dict[str, str]:
-        return {"status": "ok", "service": "voiceforensics-sim", "version": "5.7.0"}
+        return {"status": "ok", "service": "voiceforensics-sim", "version": "5.8.0"}
 
     @sim.post("/api/sim/forensics/demo")
     def sim_forensics_demo(mode: str = "spliced_hybrid") -> dict[str, object]:

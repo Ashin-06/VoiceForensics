@@ -1,4 +1,4 @@
-# VoiceForensics & ProvenanceLab (v5.6)
+# VoiceForensics & ProvenanceLab (v5.8)
 
 [![CI](https://github.com/Ashin-06/VoiceForensics/actions/workflows/ci.yml/badge.svg)](https://github.com/Ashin-06/VoiceForensics/actions/workflows/ci.yml)
 ![Python 3.11-3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
@@ -9,6 +9,16 @@
 > **Research & Legal Disclaimer:** Default deepfake detectors are calibrated on locally synthesized acoustic priors and have **not** yet been evaluated on ASVspoof 5 or In-the-Wild commercial deepfake corpora. `ExternalDatasetEvaluator` strictly rejects duplicate audio and cross-partition speaker leakage by default, evaluates non-abstained samples only, and keeps `external_benchmark_certified=False` unless independently audited.
 
 ---
+
+## v5.8 Audit Fixes
+
+- **Revocation wins the race.** Generation reservation re-checks revocation inside the same locked transaction (`CONSENT_REVOKED`).
+- **Exactly-once outbox claims.** Dispatch claims rows atomically (`PROCESSING`, with lease owner and expiry). Expired leases are reclaimed after a crash, and results apply only while the dispatcher still holds the lease.
+- **Strict consent phrases.** The challenge words and PIN must appear verbatim, contiguous and in order; only the boilerplate tolerates one ASR slip.
+- **Ultrasonic screening is part of investigations.** `investigate(..., wideband_audio=, wideband_sr=)`, the CLI (which decodes at the native rate) and `POST /api/forensics/inaudible` all run it. Every report says whether audio was actually screened (`not_evaluated`, `insufficient_bandwidth`, `insufficient_audio`, `invalid_input`). A detection also requires a narrow carrier (>= 20 dB prominence), and recovered audio is reported as a hashed *candidate*.
+- **Proxy-aware rate limits use the trusted hop** (last `X-Forwarded-For` entry).
+
+**Still research-grade (roadmap):** acoustic detectors are calibrated on synthetic priors and have not been evaluated on ASVspoof 5 or in-the-wild corpora. The ultrasonic detector is validated on synthetic AM signals only. Revocation acknowledgments are signed consumer assertions, not proof of deletion.
 
 ## v5.7 Inaudible Command Injection
 
@@ -79,4 +89,4 @@ docker run -p 8003:8003 -e VOICEFORENSICS_ENV=production ... voiceforensics
 
 Prebuilt images: `ghcr.io/ashin-06/voiceforensics:latest` (published on each `v*` tag). `GET /metrics` serves Prometheus counters (auth required); every response carries `X-Request-ID` and one JSON access-log line.
 
-Production mode refuses to start without its required secrets (see the API section). Failed logins are limited to 10 per minute per client IP.
+Production mode refuses to start without its required secrets (see the API section). Failed logins are limited to 30 per minute per client IP.

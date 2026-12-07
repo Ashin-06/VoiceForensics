@@ -10,7 +10,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from voiceforensics.audio_io import load_audio
+from voiceforensics.audio_io import load_audio, resample_audio
 from voiceforensics.consent.consent_guard import ConsentGuard
 from voiceforensics.forensics.analyzer import VoiceForensicAnalyzer
 from voiceforensics.output_security.tts_sanitizer import TTSOutputSanitizer
@@ -49,13 +49,16 @@ def investigate(
 ) -> None:
     """Run end-to-end provenance & manipulation investigation and optionally export HTML dossier."""
     raw_bytes = audio_path.read_bytes()
-    audio, sr = load_audio(raw_bytes, target_sr=16000)
+    native, native_sr = load_audio(raw_bytes, target_sr=None)
+    audio, sr = (resample_audio(native, native_sr, 16000), 16000) if native_sr != 16000 else (native, native_sr)
     rep = VoiceInvestigator().investigate(
         audio,
         sr,
         source_label=audio_path.name,
         original_bytes=raw_bytes,
         transcript_hint=transcript,
+        wideband_audio=native,  # ultrasonic screen runs on the original rate; <44.1 kHz reports insufficient_bandwidth
+        wideband_sr=native_sr,
     )
     table = Table(title=f"VoiceForensics Dossier {rep.investigation_id} ({rep.overall_verdict})")
     table.add_column("Stage")
@@ -63,6 +66,8 @@ def investigate(
     table.add_column("Summary")
     for node in rep.provenance_graph:
         table.add_row(node.stage, node.status, node.summary)
+    us = rep.ultrasonic_injection
+    table.add_row("ultrasonic_injection", str(us.get("status")), f"carrier={us.get('carrier_hz')} Hz" if us.get("evaluated") else "not screened")
     console.print(table)
     if html_out is not None:
         written = export_case_report_html(rep, html_out)

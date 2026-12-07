@@ -24,7 +24,7 @@ MAX_DECODED_SECONDS = 120.0
 
 def load_audio(
     source: str | Path | bytes | bytearray,
-    target_sr: int = 16000,
+    target_sr: int | None = 16000,
     max_duration_s: float = MAX_DECODED_SECONDS,
 ) -> tuple[np.ndarray, int]:
     try:
@@ -42,7 +42,7 @@ def load_audio(
     except (sf.LibsndfileError, OSError, RuntimeError):
         buf = io.BytesIO(bytes(source)) if isinstance(source, (bytes, bytearray)) else str(source)
         chunks: list[np.ndarray] = []
-        sr = target_sr
+        sr = target_sr or 16000
         total_samples = 0
         with av.open(buf) as container:
             stream = next((s for s in container.streams if s.type == "audio"), None)
@@ -65,7 +65,7 @@ def load_audio(
 
     if (len(mono) / max(sr, 1)) > max_duration_s:
         raise ValueError(f"Decoded audio exceeds maximum allowed duration ({max_duration_s}s)")
-    if sr != target_sr:
+    if target_sr is not None and sr != target_sr:  # None keeps the native rate (wideband forensics)
         mono = resample_audio(mono, sr, target_sr)
         sr = target_sr
     return mono, sr

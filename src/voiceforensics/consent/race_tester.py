@@ -131,7 +131,7 @@ class RevocationRaceTester:
             guard_primary.delete_biometric_data(consent.consent_id, deleted_by="voice-owner")
 
             # First outbox dispatch fails (simulating worker network partition -> rescheduled)
-            fail_dispatch = guard_primary.dispatch_revocation_outbox(
+            fail_dispatch: dict[str, Any] = guard_primary.dispatch_revocation_outbox(
                 lambda _p: False,
                 consent_id=consent.consent_id,
                 now=time.time() + 1.0,
@@ -139,7 +139,7 @@ class RevocationRaceTester:
             initial_failed = (int(fail_dispatch["rescheduled"]) + int(fail_dispatch["failed"])) >= 1
             prop_before = guard_primary.get_revocation_propagation_status(consent.consent_id)
             guard_primary.close()
-            guard_primary = None
+            guard_primary = None  # type: ignore[assignment]  # closed; finally-block skips it
 
             # Simulate worker restart holding stale consent against fresh ConsentGuard handle
             guard_restarted = ConsentGuard(
@@ -178,7 +178,7 @@ class RevocationRaceTester:
             post_leaked = any(post_checks)
 
             # Retry outbox delivery succeeds & worker submits delayed signed ack receipt
-            retry_dispatch = guard_restarted.dispatch_revocation_outbox(
+            retry_dispatch: dict[str, Any] = guard_restarted.dispatch_revocation_outbox(
                 lambda _p: True,
                 consent_id=consent.consent_id,
                 now=time.time() + 30.0,
@@ -201,7 +201,7 @@ class RevocationRaceTester:
                 receipt_signature=rcpt["receipt_signature"],
                 receipt_timestamp_utc=rcpt["timestamp_utc"],
             )
-            evidence = guard_restarted.export_consent_evidence(consent.consent_id, record=consent)
+            evidence: dict[str, Any] = guard_restarted.export_consent_evidence(consent.consent_id, record=consent)
             prop_after = evidence.get("revocation_propagation", {})
 
             biometric_state = str(evidence.get("biometric_lifecycle_state", "unknown"))

@@ -10,6 +10,10 @@
 
 ---
 
+## v5.7 Inaudible Command Injection
+
+`detect_inaudible_injection(audio, sr)` flags DolphinAttack-style commands amplitude-modulated onto a >20 kHz carrier (needs >= 44.1 kHz audio) and returns the recovered command at 16 kHz for ASR and evidence. Lower sample rates report `insufficient_bandwidth` rather than a false "clean".
+
 ## v5.6 Race Testing, Hardened Cascade & Nonce-CSP Workbench
 
 - **Revocation-to-Execution Race Tester (`RevocationRaceTester`)**: Concurrently races voice cloning authorization against consent revocation, simulated outbox webhook failure, worker restart with stale consent rejection, retry webhook dispatch, and cryptographically signed consumer acknowledgments (`race_invariants_passed`).

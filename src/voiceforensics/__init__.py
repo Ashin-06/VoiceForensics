@@ -23,6 +23,10 @@ from voiceforensics.forensics.external_eval import (
     ManifestValidationReport,
     validate_external_manifest,
 )
+from voiceforensics.forensics.inaudible import (
+    InaudibleInjectionReport,
+    detect_inaudible_injection,
+)
 from voiceforensics.models import (
     CloneRequest,
     ConsentDecision,
@@ -59,7 +63,7 @@ from voiceforensics.provenance.workbench import export_interactive_workbench_htm
 from voiceforensics.sidechannel.traffic_lab import TrafficSideChannelLab
 from voiceforensics.silence_exploit.silence_guard import SilenceHallucinationGuard
 
-__version__ = "5.6.0"
+__version__ = "5.7.0"
 
 __all__ = [
     "CascadeStageKind",
@@ -75,6 +79,7 @@ __all__ = [
     "ExternalEvalSample",
     "ExternalEvaluationReport",
     "ForensicEvidenceReport",
+    "InaudibleInjectionReport",
     "ManifestValidationReport",
     "ManipulationTimelineEvent",
     "ProvenanceCascadeBench",
@@ -98,6 +103,7 @@ __all__ = [
     "__version__",
     "create_app",
     "create_sim_app",
+    "detect_inaudible_injection",
     "export_case_report_html",
     "export_interactive_workbench_html",
     "sign_revocation_ack_receipt",

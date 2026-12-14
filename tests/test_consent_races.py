@@ -59,3 +59,34 @@ def test_consent_phrase_requires_challenge_tokens_in_order():
     assert not _phrase_matches("I authorize voice cloning under code river falcon amber 4821", exp)  # reordered
     assert not _phrase_matches("I authorize voice cloning under code amber falcon 4821", exp)  # missing word
     assert not _phrase_matches("code amber falcon river 4821", exp)  # boilerplate missing
+
+
+def test_commercial_generation_requires_configured_identity_assurance():
+    from voiceforensics.audio_io import generate_natural_like_speech
+    from voiceforensics.models import CloneRequest
+
+    sp = generate_natural_like_speech(2.0, 16000, seed=12)
+    for min_level, allowed in ((None, True), ("L2", False)):
+        g = ConsentGuard(min_assurance_commercial=min_level)
+        rec = g.issue_consent("v1", "Alice", sp, allowed_purposes=["dubbing"], commercial_allowed=True)
+        req = CloneRequest(consent_id=rec.consent_id, voice_id="v1", purpose="dubbing", is_commercial=True,
+                           requested_duration_s=5.0, text_to_speak="hello")
+        dec = g.authorize_generation(rec, req, candidate_reference_audio=sp)
+        assert dec.allowed is allowed, dec
+        assert dec.identity_assurance_level == rec.identity_assurance_level
+        if not allowed:
+            assert any(v.startswith("IDENTITY_ASSURANCE_TOO_LOW") for v in dec.violated_checks)
+
+
+def test_evidence_bundle_states_what_deletion_can_be_shown():
+    from voiceforensics.audio_io import generate_natural_like_speech
+
+    g = ConsentGuard()
+    rec = g.issue_consent("v2", "Bob", generate_natural_like_speech(2.0, 16000, seed=3))
+    before = g.export_consent_evidence(rec.consent_id, record=rec)["deletion_evidence"]
+    assert before["revocation_received"] is False and before["deletion_independently_verified"] is False
+    g.revoke_consent(rec.consent_id, reason="owner request")
+    g.delete_biometric_data(rec.consent_id, deleted_by="voice-owner")
+    after = g.export_consent_evidence(rec.consent_id, record=rec)["deletion_evidence"]
+    assert after["revocation_received"] and after["generation_disabled"] and after["active_biometrics_deleted"]
+    assert after["derived_artifacts_deleted"] == "unverifiable_from_this_system"

@@ -100,6 +100,13 @@ def _phrase_matches(transcribed: str, expected: str) -> bool:
     return sum(b.size for b in blocks) / len(prefix) >= 0.8  # one ASR slip in the 6-word boilerplate
 
 
+
+def _assurance_rank(level: str | None) -> int:
+    """'L2_external_id_with_challenge' -> 2; unknown -> -1."""
+    m = re.match(r"L(\d+)", level or "")
+    return int(m.group(1)) if m else -1
+
+
 def sign_revocation_ack_receipt(
     *,
     consent_id: str,
@@ -128,7 +135,13 @@ class ConsentGuard:
         voiceprint_threshold: float = 0.88,
         require_biometric: bool = True,
         allowed_purposes_policy: frozenset[str] | set[str] | None = None,
+        min_assurance_commercial: str | None = None,
+        min_assurance_by_purpose: dict[str, str] | None = None,
     ) -> None:
+        """``min_assurance_*`` set the lowest identity assurance (L0 < L1 < L2) a consent needs for a request,
+        e.g. ``min_assurance_commercial="L2"`` for commercial cloning; ``None`` keeps the previous behaviour."""
+        self.min_assurance_commercial = min_assurance_commercial
+        self.min_assurance_by_purpose = dict(min_assurance_by_purpose or {})
         self.db_path = str(db_path)
         self._is_memory = self.db_path == ":memory:"
         self._lock = threading.Lock()
@@ -1241,6 +1254,18 @@ class ConsentGuard:
             "revocation_propagation": self.get_revocation_propagation_status(consent_id),
             "exported_at_utc": exported_at,
         }
+        prop = bundle_body["revocation_propagation"]
+        pending = prop.get("pending_consumers", []) if isinstance(prop, dict) else []
+        # Each rung says what this system can actually show; a consumer's signed ack is its assertion, not proof.
+        bundle_body["deletion_evidence"] = {
+            "revocation_received": bool(revoked),
+            "generation_disabled": bool(revoked),  # authorize_generation re-checks revocation transactionally
+            "active_biometrics_deleted": bool(biometric_erased),
+            "downstream_consumers_acknowledged": bool(revoked) and not pending,
+            "derived_artifacts_deleted": "unverifiable_from_this_system",
+            "backup_expiry": "outside_scope_unless_key_destroyed",
+            "deletion_independently_verified": False,
+        }
         canonical = json.dumps(bundle_body, sort_keys=True, default=str).encode("utf-8")
         sig = hmac.new(self._secret, canonical, hashlib.sha256).hexdigest()
         return {**bundle_body, "bundle_hmac_sha256": sig}
@@ -1392,6 +1417,13 @@ class ConsentGuard:
         if request.is_commercial and not record.scope.commercial_allowed:
             violated.append("COMMERCIAL_USE_PROHIBITED")
 
+        required = [self.min_assurance_by_purpose.get(request.purpose)]
+        if request.is_commercial:
+            required.append(self.min_assurance_commercial)
+        need = max((r for r in required if r), key=_assurance_rank, default=None)
+        if need and _assurance_rank(record.identity_assurance_level) < _assurance_rank(need):
+            violated.append(f"IDENTITY_ASSURANCE_TOO_LOW:{record.identity_assurance_level}<{need}")
+
         if request.requested_duration_s > record.scope.max_duration_s:
             violated.append("DURATION_EXCEEDS_CONSENT_LIMIT")
 
@@ -1421,6 +1453,7 @@ class ConsentGuard:
                 voiceprint_similarity=sim,
                 generations_used=used_now,
                 revoked=revoked,
+                identity_assurance_level=record.identity_assurance_level,
             )
 
         slot_ok, used_now, err_code = self._reserve_generation_slot(
@@ -1435,6 +1468,7 @@ class ConsentGuard:
                 voiceprint_similarity=sim,
                 generations_used=used_now,
                 revoked=revoked or err_code == "CONSENT_REVOKED",
+                identity_assurance_level=record.identity_assurance_level,
             )
 
         if consumer_id:
@@ -1447,6 +1481,7 @@ class ConsentGuard:
             voiceprint_similarity=sim,
             generations_used=used_now,
             revoked=False,
+            identity_assurance_level=record.identity_assurance_level,
         )
 
     def run_lifecycle_demo(self) -> ConsentLifecycleDemoReport:

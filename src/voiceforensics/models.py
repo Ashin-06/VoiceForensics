@@ -299,6 +299,7 @@ class ConsentDecision(BaseModel):
     voiceprint_similarity: float | None = None
     generations_used: int = 0
     revoked: bool = False
+    identity_assurance_level: str | None = None
 
 
 class ConsentLifecycleDemoReport(BaseModel):

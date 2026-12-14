@@ -1,4 +1,4 @@
-# VoiceForensics & ProvenanceLab (v5.8)
+# VoiceForensics & ProvenanceLab (v5.9)
 
 [![CI](https://github.com/Ashin-06/VoiceForensics/actions/workflows/ci.yml/badge.svg)](https://github.com/Ashin-06/VoiceForensics/actions/workflows/ci.yml)
 ![Python 3.11-3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
@@ -9,6 +9,12 @@
 > **Research & Legal Disclaimer:** Default deepfake detectors are calibrated on locally synthesized acoustic priors and have **not** yet been evaluated on ASVspoof 5 or In-the-Wild commercial deepfake corpora. `ExternalDatasetEvaluator` strictly rejects duplicate audio and cross-partition speaker leakage by default, evaluates non-abstained samples only, and keeps `external_benchmark_certified=False` unless independently audited.
 
 ---
+
+## v5.9 Identity Assurance Policy & Deletion Evidence
+
+- **Minimum identity assurance per request.** `ConsentGuard(min_assurance_commercial="L2", min_assurance_by_purpose={...})` blocks under-assured consents (`IDENTITY_ASSURANCE_TOO_LOW`). Every `ConsentDecision` records the assurance level. In the API, set `VOICEFORENSICS_MIN_ASSURANCE_COMMERCIAL`.
+- **Signed evidence bundles include a `deletion_evidence` ladder:** revocation received, generation disabled, active biometrics deleted, consumers acknowledged, and explicitly *unverifiable* derived-artifact and backup deletion. `deletion_independently_verified` is never claimed.
+- **CI audits locked dependencies with pip-audit.**
 
 ## v5.8 Audit Fixes
 

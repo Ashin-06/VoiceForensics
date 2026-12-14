@@ -212,7 +212,7 @@ def create_app(
         if missing:
             raise RuntimeError(f"Production mode startup blocked — missing persisted config: {', '.join(missing)}")
 
-    app = FastAPI(title="VoiceForensics & ProvenanceLab Production API", version="5.8.0")
+    app = FastAPI(title="VoiceForensics & ProvenanceLab Production API", version="5.9.0")
     _register_exception_handlers(app)
 
     resolved_token = api_token or env_tok or secrets.token_urlsafe(24)
@@ -236,7 +236,11 @@ def create_app(
     )
     sanitizer = TTSOutputSanitizer()
     silence_guard = SilenceHallucinationGuard()
-    consent_guard = ConsentGuard(db_path=db_path)
+    consent_guard = ConsentGuard(
+        db_path=db_path,
+        # e.g. VOICEFORENSICS_MIN_ASSURANCE_COMMERCIAL=L2 requires external ID for commercial cloning
+        min_assurance_commercial=os.environ.get("VOICEFORENSICS_MIN_ASSURANCE_COMMERCIAL") or None,
+    )
     consumer_auth_map: dict[str, str] = {}
     if consumer_identities:
         for cons_id, (bearer_tok, hmac_sec, prov, app_name) in consumer_identities.items():
@@ -300,7 +304,7 @@ def create_app(
 
     @app.get("/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "service": "voiceforensics", "version": "5.8.0"}
+        return {"status": "ok", "service": "voiceforensics", "version": "5.9.0"}
 
     @app.post("/api/forensics/analyze")
     async def analyze_upload(
@@ -550,7 +554,7 @@ def create_app(
 
 def create_sim_app() -> FastAPI:
     """Isolated Simulation & Demo FastAPI App for VoiceForensics (never mounted in production)."""
-    sim = FastAPI(title="VoiceForensics Simulation Sandbox API", version="5.8.0")
+    sim = FastAPI(title="VoiceForensics Simulation Sandbox API", version="5.9.0")
     _register_exception_handlers(sim)
     analyzer = VoiceForensicAnalyzer()
     launder_lab = ProvenanceLaunderingLab()
@@ -564,7 +568,7 @@ def create_sim_app() -> FastAPI:
 
     @sim.get("/health")
     def sim_health() -> dict[str, str]:
-        return {"status": "ok", "service": "voiceforensics-sim", "version": "5.8.0"}
+        return {"status": "ok", "service": "voiceforensics-sim", "version": "5.9.0"}
 
     @sim.post("/api/sim/forensics/demo")
     def sim_forensics_demo(mode: str = "spliced_hybrid") -> dict[str, object]:

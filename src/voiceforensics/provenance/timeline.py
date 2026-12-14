@@ -38,7 +38,7 @@ def _resolve_vf_version() -> str:
     try:
         return importlib.metadata.version("voiceforensics")
     except importlib.metadata.PackageNotFoundError:
-        return "5.8.0"
+        return "5.9.0"
 
 
 def _redact_text(text: str) -> str:
